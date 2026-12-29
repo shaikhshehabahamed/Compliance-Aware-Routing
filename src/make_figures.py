@@ -1,7 +1,14 @@
 """
-Generates every figure for the paper from the saved results/metrics files.
-Run after run_deviation_modeling.py, run_timewindow_evaluation.py, and
-run_sensitivity.py have all completed on the full (non-smoke) settings.
+The paper figures, drawn from the saved results.
+
+  fig_deviation    share of stops reordered per route, and weekly reorder rate
+
+  fig_timing       arrivals around the window edges, and observed versus
+                   model-expected on-time share of shifted windows
+  fig_robustness   on-time rate versus driver response (lambda) and versus
+                   the window budget
+
+    python make_figures.py
 """
 from __future__ import annotations
 
@@ -12,196 +19,168 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
-from plotting_style import METHOD_COLORS, OPT_COLORS, PALETTE, apply_style, save
+from plotting_style import (AQUA, BLUE, COLUMN_IN, INK, INK_2, ORANGE, apply_style, save)
 
 ROOT = Path(__file__).resolve().parents[1]
 METRICS = ROOT / "results" / "metrics"
-FIGS = ROOT / "results" / "figures"
-FIGS.mkdir(parents=True, exist_ok=True)
+FIGURES = ROOT / "results" / "figures"
+PROCESSED = ROOT / "data" / "processed"
 
-METHOD_LABELS = {"linear": "Linear/Logistic", "random_forest": "Random Forest",
-                  "xgboost": "XGBoost", "lightgbm": "LightGBM", "mlp": "MLP"}
-OPT_LABELS = {"status_quo_rate": "Status quo\n(historical)", "equal_split_rate": "Equal split\n(recentred)",
-              "recenter_only_rate": "Recentred,\nsame widths", "greedy_rate": "Greedy\n(heuristic)",
-              "ga_rate": "Genetic\nalgorithm", "optimized_rate": "Compliance-aware\n(ours)",
-              "oracle_rate": "Oracle\n(hindsight)"}
+EDGE_H, EDGE_BIN = 30, 2.0
 
 
-def fig_model_comparison(results: dict, task: str, metric: str, ylabel: str, fname: str, higher_better: bool):
-    df = pd.DataFrame(results[task]["multiseed_results"])
-    order = df.groupby("method")[metric].mean().sort_values(ascending=not higher_better).index.tolist()
-    fig, ax = plt.subplots(figsize=(4.6, 3.2))
-    data = [df.loc[df.method == m, metric].values for m in order]
-    bp = ax.boxplot(data, tick_labels=[METHOD_LABELS[m] for m in order], patch_artist=True, widths=0.55,
-                     medianprops=dict(color="black", linewidth=1.2), showmeans=True,
-                     meanprops=dict(marker="D", markerfacecolor="white", markeredgecolor="black", markersize=4))
-    for patch, m in zip(bp["boxes"], order):
-        patch.set_facecolor(METHOD_COLORS[m])
-        patch.set_alpha(0.75)
-    best = results[task]["best_method"]
-    if best in order:
-        ax.get_xticklabels()[order.index(best)].set_fontweight("bold")
-    ax.set_ylabel(ylabel)
-    ax.set_title(f"Task {task[-1]}: {'sequence-reorder classification' if task=='T1' else 'arrival-time regression'} "
-                 f"({len(df['seed'].unique())} seeds)", fontsize=9)
-    plt.xticks(rotation=0, fontsize=8)
-    fig.tight_layout()
-    save(fig, FIGS / fname)
-    plt.close(fig)
+def load(name):
+    with open(METRICS / name) as f:
+        return json.load(f)
 
 
-def fig_optimization_comparison(tw_summary: dict):
-    means = tw_summary["summary_mean"]
-    stds = tw_summary["summary_std"]
-    cols = ["status_quo_rate", "equal_split_rate", "recenter_only_rate", "greedy_rate",
-            "ga_rate", "optimized_rate", "oracle_rate"]
-    vals = [means[c] * 100 for c in cols]
-    errs = [stds[c] * 100 for c in cols]
-    colors = [OPT_COLORS[c.replace("_rate", "")] for c in cols]
+def fig_deviation():
+    stop = pd.read_parquet(PROCESSED / "stop_table.parquet")
+    with open(PROCESSED / "pipeline_summary.json") as f:
+        weeks = json.load(f)["week_info"]
+    per_route = stop.groupby("Route ID")["reordered"].mean()
+    weekly = stop.groupby("route_week")["reordered"].mean() * 100
 
-    fig, ax = plt.subplots(figsize=(5.2, 3.4))
-    x = np.arange(len(cols))
-    ax.bar(x, vals, yerr=errs, capsize=3, color=colors, alpha=0.85,
-           error_kw=dict(elinewidth=1, ecolor="black"))
-    for xi, v in zip(x, vals):
-        ax.text(xi, v + 1.0, f"{v:.1f}%", ha="center", fontsize=8)
-    ax.set_xticks(x)
-    ax.set_xticklabels([OPT_LABELS[c] for c in cols], fontsize=8)
-    ax.set_ylabel("Predicted on-time rate (%)")
-    ax.set_ylim(0, 105)
-    ax.set_title("Time-window budget allocation: predicted on-time rate by strategy\n"
-                  "(same total promised-window budget in every strategy)", fontsize=9)
-    fig.tight_layout()
-    save(fig, FIGS / "fig_optimization_comparison")
-    plt.close(fig)
+    fig, (a, b) = plt.subplots(1, 2, figsize=(COLUMN_IN, 1.45), gridspec_kw={"wspace": 0.42})
+    fig.subplots_adjust(left=0.12, right=0.99, top=0.87, bottom=0.25)
+    bins = np.linspace(0, 1.0, 21)
+    share = np.histogram(per_route, bins=bins)[0] / len(per_route) * 100
+    share[0] = (per_route[per_route > 0] < bins[1]).mean() * 100 * (per_route > 0).mean()
+    a.bar(bins[:-1] + 0.025, share, width=0.042, color=BLUE, linewidth=0)
+    exact = (per_route == 0).mean() * 100
+    a.bar([-0.045], [exact], width=0.042, color=ORANGE, linewidth=0)
+    a.annotate(f"{exact:.1f}% as planned", (-0.02, exact), xytext=(0.12, exact - 1.5), fontsize=7,
+               arrowprops=dict(arrowstyle="-", color=INK_2, lw=0.6))
+    a.set_xlim(-0.08, 1.02)
+    a.set_xticks([0, 0.25, 0.5, 0.75, 1])
+    a.set_xticklabels(["0", ".25", ".5", ".75", "1"])
+    a.set_xlabel("Share of stops reordered", labelpad=1)
+    a.set_ylabel("Routes (%)", labelpad=1)
+    a.set_title("(a) Per route", pad=3)
 
-
-def fig_sensitivity(sens: pd.DataFrame):
-    fig, axes = plt.subplots(1, 2, figsize=(8.6, 3.2))
-
-    budget = sens[sens.sweep == "budget_scale"]
-    g = budget.groupby("budget_scale").agg(opt=("optimized_rate", "mean"), opt_sd=("optimized_rate", "std"),
-                                            sq=("status_quo_rate", "mean"))
-    axes[0].errorbar(g.index, g["opt"] * 100, yerr=g["opt_sd"] * 100, marker="o", color=PALETTE["blue"],
-                      label="Compliance-aware (ours)", capsize=3)
-    axes[0].plot(g.index, g["sq"] * 100, marker="s", color=PALETTE["grey"], linestyle="--", label="Status quo")
-    axes[0].set_xlabel("Budget scale (x historical total window width)")
-    axes[0].set_ylabel("Predicted on-time rate (%)")
-    axes[0].set_title("(a) Sensitivity to budget generosity", fontsize=9)
-    axes[0].legend(fontsize=7, frameon=False)
-
-    strata = sens[sens.sweep == "n_strata"]
-    g2 = strata.groupby("n_strata").agg(opt=("optimized_rate", "mean"), opt_sd=("optimized_rate", "std"))
-    axes[1].errorbar(g2.index, g2["opt"] * 100, yerr=g2["opt_sd"] * 100, marker="o", color=PALETTE["blue"], capsize=3)
-    axes[1].set_xlabel("Number of risk strata in residual calibrator")
-    axes[1].set_ylabel("Predicted on-time rate (%)")
-    axes[1].set_title("(b) Sensitivity to risk-stratification granularity", fontsize=9)
-
-    fig.tight_layout()
-    save(fig, FIGS / "fig_sensitivity")
-    plt.close(fig)
+    x = weekly.index + 1
+    b.plot(x, weekly.to_numpy(), color=BLUE)
+    for start, label in [(weeks["val_weeks"][0] + 1, "Val."), (weeks["test_weeks"][0] + 1, "Test")]:
+        b.axvline(start - 0.5, color=INK_2, lw=0.8, ls=(0, (5, 3)))
+        b.text(start, 0.05, label, transform=b.get_xaxis_transform(), fontsize=7, va="bottom")
+    lo, hi = np.floor(weekly.min() / 5) * 5 - 5, np.ceil(weekly.max() / 5) * 5 + 2
+    b.set_ylim(lo, hi)
+    b.set_xticks([1, 8, 16, 24, 32])
+    b.set_xlabel("Week", labelpad=1)
+    b.set_ylabel("Stops reordered (%)", labelpad=1)
+    b.set_title("(b) Per week", pad=3)
+    save(fig, FIGURES / "fig_deviation")
 
 
-def fig_deviation_overview(stop: pd.DataFrame):
-    fig, axes = plt.subplots(1, 3, figsize=(9.5, 3.0))
+def fig_timing():
+    timing = load("timing_analysis.json")
+    stop = pd.read_parquet(PROCESSED / "stop_table.parquet")
+    d = stop[(stop["Delivery"] == 1) & (stop["window_width"] > 0)]
+    y, E, L = (d[c].to_numpy() for c in ["Arrived Time", "Earliest Time", "Latest Time"])
 
-    route_dev = stop.groupby(["Route ID", "Week ID"])["reordered"].mean() * 100
-    axes[0].hist(route_dev, bins=30, color=PALETTE["blue"], alpha=0.85)
-    axes[0].set_xlabel("Stops reordered per route (%)")
-    axes[0].set_ylabel("Number of routes")
-    axes[0].set_title("(a) Route-level deviation", fontsize=9)
+    fig = plt.figure(figsize=(COLUMN_IN, 3.4))
+    gs = fig.add_gridspec(2, 2, height_ratios=[1, 1.15], hspace=0.74, wspace=0.12,
+                          left=0.12, right=0.965, top=0.93, bottom=0.17)
+    axes = [fig.add_subplot(gs[0, 0])]
+    axes.append(fig.add_subplot(gs[0, 1], sharey=axes[0]))
+    edges = np.arange(-EDGE_H, EDGE_H + EDGE_BIN, EDGE_BIN)
+    mids = (edges[:-1] + edges[1:]) / 2
+    jumps = timing["edges_all"][f"h{EDGE_H}"]
+    for ax, ref, key, title, keep in [
+            (axes[0], E, "open+0", "(a) Window opens", (E >= EDGE_H) & (L - E >= EDGE_H)),
+            (axes[1], L, "close+0", "(b) Window closes", (L - E >= EDGE_H))]:
+        counts, _ = np.histogram((y - ref)[keep], bins=edges)
+        share = 100 * counts / keep.sum() / EDGE_BIN            # % of stops per minute
+        ax.plot(mids, share, "o", ms=2.6, color=BLUE, mec="none")
+        for side in (mids < 0, mids > 0):
+            x = mids[side]
+            coef = np.polyfit(x, share[side], 1, w=np.sqrt(1 - np.abs(x) / EDGE_H))
+            line = np.array([0, -EDGE_H]) if x[0] < 0 else np.array([0, EDGE_H])
+            ax.plot(line, np.polyval(coef, line), color=INK, lw=1.0)
+        ax.axvline(0, color=INK_2, lw=0.9, ls=(0, (5, 3)))
+        j = jumps[key]["jump"]
+        ax.set_title(title, pad=3)
+        # two lines, so that the label stays clear of the edge line in the middle
+        ax.text(0.04 if key == "open+0" else 0.96, 0.96, f"log jump\n{j:+.2f}".replace("-", "\u2212"),
+                transform=ax.transAxes, va="top", ha="left" if key == "open+0" else "right", fontsize=7,
+                linespacing=1.05)
+        ax.set_xticks([-30, -15, 0, 15, 30])
+        ax.set_xlabel("Arrival minus edge (min)", labelpad=1)
+    axes[0].set_ylabel("Arrivals (% per min)", labelpad=2)
+    plt.setp(axes[1].get_yticklabels(), visible=False)
 
-    delivery = stop[stop["Delivery"] == 1]
-    counts = [delivery["on_time"].mean() * 100, delivery["early"].mean() * 100, delivery["late"].mean() * 100]
-    axes[1].bar(["On time", "Early", "Late"], counts, color=[PALETTE["green"], PALETTE["sky"], PALETTE["vermillion"]], alpha=0.85)
-    for i, v in enumerate(counts):
-        axes[1].text(i, v + 1, f"{v:.1f}%", ha="center", fontsize=8)
-    axes[1].set_ylabel("Share of deliveries (%)")
-    axes[1].set_title("(b) Time-window compliance", fontsize=9)
-    axes[1].set_ylim(0, 100)
-
-    week_dev = stop.groupby("Week ID")["reordered"].mean() * 100
-    axes[2].plot(week_dev.index, week_dev.values, marker="o", color=PALETTE["blue"], markersize=3)
-    axes[2].axvspan(19, 24, color=PALETTE["grey"], alpha=0.15, label="Validation")
-    axes[2].axvspan(25, week_dev.index.max(), color=PALETTE["orange"], alpha=0.15, label="Test")
-    axes[2].set_xlabel("Week")
-    axes[2].set_ylabel("Stops reordered (%)")
-    axes[2].set_title("(c) Deviation rate over time", fontsize=9)
-    axes[2].legend(fontsize=7, frameon=False)
-
-    fig.tight_layout()
-    save(fig, FIGS / "fig_deviation_overview")
-    plt.close(fig)
-
-
-def fig_ablation_features(ablation: dict):
-    fig, axes = plt.subplots(1, 2, figsize=(8.6, 3.4))
-    variant_order = ["full", "no_addr_history", "no_driver_history", "no_history_all"]
-    variant_labels = {"full": "Full\nfeature set", "no_addr_history": "No address\nhistory",
-                       "no_driver_history": "No driver\nhistory", "no_history_all": "No history\n(cold start)"}
-    colors = [PALETTE["blue"], PALETTE["sky"], PALETTE["orange"], PALETTE["vermillion"]]
-
-    panels = [(axes[0], "T1", "AUROC (higher is better)"), (axes[1], "T2", "MAE, minutes (lower is better)")]
-    for ax, task, ylabel in panels:
-        summ = ablation[task]["summary"]
-        metric = ablation[task]["primary_metric"]
-        vals = [summ[v][f"{metric}_mean"] for v in variant_order]
-        errs = [summ[v][f"{metric}_std"] for v in variant_order]
-        x = np.arange(len(variant_order))
-        ax.bar(x, vals, yerr=errs, capsize=3, color=colors, alpha=0.85,
-               error_kw=dict(elinewidth=1, ecolor="black"))
-        for xi, v in zip(x, vals):
-            ax.text(xi, v, f"{v:.3f}" if task == "T1" else f"{v:.1f}", ha="center", va="bottom", fontsize=7)
-        ax.set_xticks(x)
-        ax.set_xticklabels([variant_labels[v] for v in variant_order], fontsize=8)
-        ax.set_ylabel(ylabel, fontsize=9)
-        ax.set_title(f"Task {task[-1]} ({ablation[task]['best_method']})", fontsize=9)
-
-    fig.suptitle("Ablation: contribution of leak-free driver x address familiarity features", fontsize=9.5, y=1.02)
-    fig.tight_layout()
-    save(fig, FIGS / "fig_ablation_features")
-    plt.close(fig)
+    ax = fig.add_subplot(gs[1, :])
+    c = timing["shift_curve"]
+    x = np.array(c["shift"])
+    for key, label, color, ls in [("observed", "Observed", BLUE, "-"),
+                                  ("aware_model", "Model given the window", AQUA, (0, (1, 1.2))),
+                                  ("blind_model", "Window-blind model", ORANGE, (0, (5, 2)))]:
+        ax.plot(x, 100 * np.array(c[key]), color=color, ls=ls, label=label)
+    ax.axvline(0, color=INK_2, lw=0.9, ls=(0, (5, 3)))
+    ax.set_xticks(np.arange(-240, 241, 60))
+    ax.set_xlim(-245, 245)
+    ax.set_title("(c) All windows shifted together", pad=3)
+    ax.set_xlabel("Shift of the window, $\\delta$ (min)", labelpad=1)
+    ax.set_ylabel("Inside window (%)", labelpad=2)
+    ax.legend(loc="upper center", bbox_to_anchor=(0.45, -0.3), ncol=3, fontsize=7,
+              handlelength=2.0, columnspacing=0.9, handletextpad=0.4)
+    save(fig, FIGURES / "fig_timing")
 
 
-def fig_feature_importance(importances: pd.DataFrame, task: str, fname: str):
-    top = importances.sort_values("importance", ascending=True).tail(12)
-    fig, ax = plt.subplots(figsize=(5, 4))
-    ax.barh(top["feature"], top["importance"], color=PALETTE["blue"], alpha=0.85)
-    ax.set_xlabel("Permutation importance")
-    ax.set_title(f"Feature importance — best model, Task {task[-1]}", fontsize=9)
-    fig.tight_layout()
-    save(fig, FIGS / fname)
-    plt.close(fig)
+def fig_robustness():
+    ev = load("timewindow_evaluation.json")
+    rates = ev["rates"]
+    lam = [0.0, 0.25, 0.5, 0.75, 1.0]
+    fig, (a, b) = plt.subplots(1, 2, figsize=(COLUMN_IN, 2.0), gridspec_kw={"wspace": 0.52})
+    fig.subplots_adjust(left=0.12, right=0.99, top=0.9, bottom=0.36)
+    series = [("proposed", "Proposed", BLUE, "-", "o"),
+              ("equal_split", "Equal split", ORANGE, (0, (5, 2)), "s"),
+              ("recentred", "Recentered", AQUA, (0, (1, 1.2)), "^")]
+    for key, label, color, ls, mk in series:
+        a.plot(lam, [100 * rates[f"{key}|{v}"] for v in lam], color=color, ls=ls, marker=mk,
+               mec="white", mew=0.6, ms=4.5, label=label)
+    sq = 100 * rates["status_quo|0.0"]
+    a.axhline(sq, color=INK_2, lw=1.0, ls=(0, (6, 4)), label="Status quo (observed)")
+    a.set_title("(a) Driver response", pad=3)
+    a.set_xlabel(r"Share of window shift followed, $\lambda$", labelpad=2)
+    a.set_ylabel("On-time (%)", labelpad=2)
+    a.set_xticks(lam)
+    a.set_xticklabels(["0", ".25", ".5", ".75", "1"])
+
+    sens = ev["budget_sensitivity"]
+    scales = sorted([float(s) for s in sens] + [1.0])
+
+    def value(key, v, s):
+        return 100 * (rates[f"{key}|{v}"] if s == 1.0 else sens[str(s)][f"{key}|{v}"])
+
+    for key, color in [("proposed", BLUE), ("equal_split", ORANGE)]:
+        b.plot(scales, [value(key, 0.0, s) for s in scales], color=color, ls="-", marker="o",
+               mec="white", mew=0.6, ms=4)
+        b.plot(scales, [value(key, 1.0, s) for s in scales], color=color, ls=(0, (2, 1)), marker="o",
+               mfc="white", mec=color, mew=0.9, ms=4)
+    b.axhline(sq, color=INK_2, lw=1.0, ls=(0, (6, 4)))
+    b.set_title("(b) Window budget", pad=3)
+    b.set_xlabel("Budget (\u00d7 historical)", labelpad=2)
+    b.set_ylabel("On-time (%)", labelpad=1)
+    b.set_xticks(scales)
+    b.set_xticklabels([f"{s:g}" for s in scales])
+    handles, labels = a.get_legend_handles_labels()
+    from matplotlib.lines import Line2D
+    handles += [Line2D([], [], color=INK_2, ls="-", marker="o", ms=4, mec=INK_2),
+                Line2D([], [], color=INK_2, ls=(0, (2, 1)), marker="o", ms=4, mfc="white", mec=INK_2)]
+    labels += [r"$\lambda=0$ in (b)", r"$\lambda=1$ in (b)"]
+    fig.legend(handles, labels, loc="lower center", ncol=3, fontsize=7, handlelength=2.0,
+               columnspacing=0.9, handletextpad=0.4, bbox_to_anchor=(0.53, -0.01))
+    save(fig, FIGURES / "fig_robustness")
 
 
 def main():
     apply_style()
-    with open(METRICS / "deviation_modeling_results.json") as f:
-        dev_results = json.load(f)
-    fig_model_comparison(dev_results, "T1", "auroc", "AUROC (higher is better)", "fig_t1_model_comparison", True)
-    fig_model_comparison(dev_results, "T2", "mae", "MAE, minutes (lower is better)", "fig_t2_model_comparison", False)
-
-    with open(METRICS / "timewindow_evaluation.json") as f:
-        tw = json.load(f)
-    fig_optimization_comparison(tw)
-
-    sens = pd.read_csv(METRICS / "sensitivity_analysis.csv")
-    fig_sensitivity(sens)
-
-    stop = pd.read_parquet(ROOT / "data" / "processed" / "stop_table.parquet")
-    fig_deviation_overview(stop)
-
-    for task, fname in [("T1", "fig_t1_feature_importance"), ("T2", "fig_t2_feature_importance")]:
-        p = METRICS / f"feature_importance_{task}.csv"
-        if p.exists():
-            fig_feature_importance(pd.read_csv(p), task, fname)
-
-    p = METRICS / "ablation_features_results.json"
-    if p.exists():
-        with open(p) as f:
-            fig_ablation_features(json.load(f))
-
-    print("All figures written to", FIGS)
+    FIGURES.mkdir(parents=True, exist_ok=True)
+    fig_deviation()
+    fig_timing()
+    fig_robustness()
+    print("figures written to", FIGURES)
 
 
 if __name__ == "__main__":

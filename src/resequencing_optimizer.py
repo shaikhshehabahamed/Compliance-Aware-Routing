@@ -47,7 +47,7 @@ def mine_adjacency_graph(df: pd.DataFrame) -> dict[tuple[int, int], float]:
         key = (a, b) if a < b else (b, a)
         edges.setdefault(key, []).append(dist)
 
-    for (rid, wid), g in df.groupby(["Route ID", "Week ID"]):
+    for _, g in df.groupby("Route ID"):
         gp = g.sort_values("IndexP")
         addr_p = gp["Address ID"].values
         dist_p = gp["DistanceP"].values
