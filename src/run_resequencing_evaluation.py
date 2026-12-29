@@ -18,7 +18,8 @@ import pandas as pd
 import deviation_models as dm
 import features as feat
 import resequencing_optimizer as ro
-from data_pipeline import ROUTE_KEY, load_raw, clean_anomalous_routes, build_route_table, temporal_split
+from data_pipeline import (ROUTE_KEY, add_route_date, build_route_table, clean_anomalous_routes,
+                           load_raw, temporal_split)
 from run_deviation_modeling import load_splits, prep_task
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -50,7 +51,7 @@ def main(smoke: bool = False):
     feature_cols = data_t1["feature_names"]
 
     # re-load raw (address-level) data to mine the adjacency graph, restricted to train+val weeks
-    raw = load_raw()
+    raw = add_route_date(load_raw())
     raw, _ = clean_anomalous_routes(raw)
     route_tbl = build_route_table(raw)
     split, _ = temporal_split(route_tbl)
@@ -67,7 +68,7 @@ def main(smoke: bool = False):
     rows = []
     n_attempted = 0
     n_skipped_depot_not_first = 0
-    for (rid, wid), g in single_loop.groupby(ROUTE_KEY):
+    for rid, g in single_loop.groupby("Route ID"):
         gp = g.sort_values("IndexP").reset_index(drop=True)
         # drop a second depot row if present (return-to-depot marker, not a stop to sequence)
         depot_rows = gp[gp["Depot"] == 1]
@@ -105,7 +106,7 @@ def main(smoke: bool = False):
         hist_actual_dist = gp.sort_values("IndexA").loc[gp["Depot"] == 0, "DistanceA"].sum()
 
         rows.append({
-            "route_id": rid, "week_id": wid, "n_stops": n, "coverage": coverage,
+            "route_id": rid, "n_stops": n, "coverage": coverage,
             "historical_planned_distance": float(hist_planned_dist),
             "historical_actual_distance": float(hist_actual_dist),
             "replanned_distance": sol["total_distance"],

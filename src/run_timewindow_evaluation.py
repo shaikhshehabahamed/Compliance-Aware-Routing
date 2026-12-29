@@ -1,11 +1,29 @@
 """
-Part A evaluation: compliance-aware time-window budget allocation vs.
-baselines, on the held-out test routes, across multiple seeds, with paired
-statistical tests and a budget-scaling sensitivity sweep.
+Part 2: reallocate each test route's time-window budget and evaluate on the
+realized arrivals.
 
-Requires results/metrics/deviation_modeling_results.json to exist (run
-run_deviation_modeling.py first) so we know each task's best method +
-hyperparameters.
+For every strategy the chosen windows are checked against what actually
+happened. Because a driver might react to a new window, the on-time indicator
+is computed under a response parameter lambda: arrivals move by lambda times
+the shift of the window centre,
+    y'(lambda) = y + lambda * (c - m),
+where m is the historical window midpoint and c the new centre. lambda = 0
+replays the realized arrivals; lambda = 1 lets drivers move fully with the
+window, so only the width matters.
+
+Intervals come from a bootstrap over test routes (and over drivers), with
+per-route outcomes averaged over the 10 model seeds; pairwise p-values come
+from a paired sign-flip test over routes with Holm correction.
+
+Outputs (results/metrics)
+  timewindow_evaluation.json, timewindow_route_level.parquet
+
+Each seed is checkpointed, so seeds can run in separate processes:
+    python run_timewindow_evaluation.py --seeds 0,1,2   # compute and cache only
+    python run_timewindow_evaluation.py                 # all seeds, then summarise
+
+Usage:
+    python run_timewindow_evaluation.py [--smoke]
 """
 from __future__ import annotations
 
@@ -16,223 +34,278 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from scipy import stats
 
-import deviation_models as dm
-import features as feat
 import timewindow_optimizer as two
-from run_deviation_modeling import load_splits, prep_task
 
 ROOT = Path(__file__).resolve().parents[1]
 RESULTS_METRICS = ROOT / "results" / "metrics"
+RESULTS_PRED = ROOT / "results" / "predictions"
+
+LAMBDAS = [0.0, 0.25, 0.5, 0.75, 1.0]
+BUDGET_SCALES = [0.7, 0.85, 1.15, 1.3]
+N_BOOT = 10_000
+N_PERM = 100_000
 
 
-def fit_predict(method: str, task: str, params_raw: dict, X_fit, y_fit, X_pred, seed: int):
-    params = dm.finalize_params(method, params_raw)
-    model = dm.get_model(method, task, params, seed=seed)
-    model.fit(X_fit, y_fit)
-    if task == "T1":
-        return model.predict_proba(X_pred)[:, 1]
-    return model.predict(X_pred)
-
-
-def evaluate_one_seed(seed: int, data_t1: dict, data_t2: dict, best: dict,
-                       test_stop: pd.DataFrame, n_strata: int, budget_scale: float,
-                       time_limit_s: float, compute_ga: bool = False) -> dict:
-    t1_method, t1_params = best["T1"]["best_method"], best["T1"]["tuning_summary"][best["T1"]["best_method"]]["best_params"]
-    t2_method, t2_params = best["T2"]["best_method"], best["T2"]["tuning_summary"][best["T2"]["best_method"]]["best_params"]
-
-    # calibration predictions (train-only model -> predict on val) for the residual calibrator
-    risk_val = fit_predict(t1_method, "T1", t1_params, data_t1["X_train"], data_t1["y_train"],
-                            data_t1["X_val"], seed)
-    pred_val = fit_predict(t2_method, "T2", t2_params, data_t2["X_train"], data_t2["y_train"],
-                            data_t2["X_val"], seed)
-    resid_val = data_t2["y_val"] - pred_val
-    calibrator = two.ResidualCalibrator(n_strata=n_strata).fit(risk_val, resid_val)
-
-    # deployment predictions (train+val model -> predict on test)
-    risk_test = fit_predict(t1_method, "T1", t1_params, data_t1["X_trainval"], data_t1["y_trainval"],
-                             data_t1["X_test"], seed)
-    pred_test = fit_predict(t2_method, "T2", t2_params, data_t2["X_trainval"], data_t2["y_trainval"],
-                             data_t2["X_test"], seed)
-
-    ts = test_stop.reset_index(drop=True).copy()
-    ts["pred_arrival"] = pred_test
-    ts["risk_score"] = risk_test
-    delivery = ts[ts["Delivery"] == 1].copy()
-
-    rows = []
-    for route_idx, ((rid, wid), g) in enumerate(delivery.groupby(["Route ID", "Week ID"])):
-        n = len(g)
-        if n < 2:
-            continue
-        budget = g["window_width"].sum() * budget_scale
-        pred_arrival = g["pred_arrival"].values
-        risk_score = g["risk_score"].values
-        true_arrival = g["Arrived Time"].values
-        hist_width = g["window_width"].values
-        hist_mid = g["window_mid"].values
-
-        strata = calibrator.stratum_of(risk_score)
-
-        # 1. status quo (real historical center+width). The historical window is
-        # centred at hist_mid, NOT at the model's prediction, so this must use
-        # the asymmetric form: offsets are relative to pred_arrival, not to the
-        # window's own centre.
-        hist_earliest = hist_mid - hist_width / 2.0
-        hist_latest = hist_mid + hist_width / 2.0
-        p_sq = calibrator.p_within_offsets(hist_earliest - pred_arrival, hist_latest - pred_arrival, strata)
-        real_on_time = g["on_time"].values.astype(float)
-
-        # 2. recentred equal split of the same budget
-        w_eq = two.equal_split_allocation(n, budget)
-        p_eq = calibrator.p_on_time(w_eq / 2.0, strata)
-
-        # 3. recentred, same per-stop width as status quo (isolates centering value)
-        p_recenter_only = calibrator.p_on_time((hist_width * budget_scale) / 2.0, strata)
-
-        # 4. risk-informed optimized allocation (exact, CP-SAT)
-        sol = two.solve_route_allocation(pred_arrival, budget, calibrator, risk_score,
-                                          time_limit_s=time_limit_s)
-        p_opt = calibrator.p_on_time(sol["widths"] / 2.0, strata)
-
-        # 4b. ablation: risk-informed allocation via a cheap greedy heuristic
-        # instead of exact CP-SAT, on the IDENTICAL probability grid -- isolates
-        # the value of exact optimization from the value of being risk-informed
-        # at all (that latter value is already captured by optimized vs. equal_split).
-        sol_greedy = two.greedy_allocation(pred_arrival, budget, calibrator, risk_score)
-        p_greedy = calibrator.p_on_time(sol_greedy["widths"] / 2.0, strata)
-
-        # 4c. supplementary robustness check: genetic algorithm on the IDENTICAL
-        # probability grid (see ga_allocation's docstring for why GA, not PSO).
-        # Optional (compute_ga) and off by default: run_sensitivity.py calls this
-        # function 27 times per sweep and must not pay GA's ~4.6x-slower-than-exact
-        # per-route cost on every one of those calls. Route-indexed seed keeps the
-        # comparison reproducible if this is ever re-run from scratch.
-        if compute_ga:
-            ga_seed = seed * 100_003 + route_idx
-            sol_ga = two.ga_allocation(pred_arrival, budget, calibrator, risk_score, seed=ga_seed)
-            p_ga = calibrator.p_on_time(sol_ga["widths"] / 2.0, strata)
-
-        # 5. oracle: hindsight upper bound -- same width grid, same budget,
-        # but the TRUE arrival times, solved as the identical knapsack
-        # solve_route_allocation uses (see oracle_allocation's docstring for
-        # why a cheapest-first greedy is wrong here: it can violate the
-        # MIN_WIDTH floor every other method respects and score BELOW them).
-        sol_oracle = two.oracle_allocation(pred_arrival, true_arrival, budget, time_limit_s=time_limit_s)
-
-        row = {
-            "route_id": rid, "week_id": wid, "n_stops": n, "budget": budget,
-            "status_quo_expected": p_sq.sum(), "status_quo_real_ontime": real_on_time.sum(),
-            "equal_split_expected": p_eq.sum(),
-            "recenter_only_expected": p_recenter_only.sum(),
-            "optimized_expected": p_opt.sum(),
-            "greedy_expected": p_greedy.sum(),
-            "oracle_expected": sol_oracle["true_on_time_count"],
-            "opt_status": sol["status"],
-            "greedy_status": sol_greedy["status"],
-            "oracle_status": sol_oracle["status"],
-        }
-        if compute_ga:
-            row["ga_expected"] = p_ga.sum()
-            row["ga_status"] = sol_ga["status"]
-        rows.append(row)
-
-    route_df = pd.DataFrame(rows)
-    totals = {
-        "n_routes": len(route_df),
-        "n_stops": int(route_df["n_stops"].sum()),
-        "status_quo_rate": route_df["status_quo_expected"].sum() / route_df["n_stops"].sum(),
-        "status_quo_real_rate": route_df["status_quo_real_ontime"].sum() / route_df["n_stops"].sum(),
-        "equal_split_rate": route_df["equal_split_expected"].sum() / route_df["n_stops"].sum(),
-        "recenter_only_rate": route_df["recenter_only_expected"].sum() / route_df["n_stops"].sum(),
-        "optimized_rate": route_df["optimized_expected"].sum() / route_df["n_stops"].sum(),
-        "greedy_rate": route_df["greedy_expected"].sum() / route_df["n_stops"].sum(),
-        "oracle_rate": route_df["oracle_expected"].sum() / route_df["n_stops"].sum(),
-        "seed": seed, "n_strata": n_strata, "budget_scale": budget_scale,
+def calibrators(val: pd.DataFrame) -> dict:
+    """Fitted on the validation delivery stops of one seed."""
+    v = val[val["Delivery"] == 1]
+    res = (v["Arrived Time"] - v["pred"]).to_numpy()
+    res_blind = (v["Arrived Time"] - v["pred_blind"]).to_numpy()
+    return {
+        "spread": two.SpreadCalibrator().fit(res, v["spread"].to_numpy()),
+        "risk": two.StratumCalibrator(5).fit(res, v["risk"].to_numpy()),
+        "blind": two.StratumCalibrator(5).fit(res_blind, v["risk"].to_numpy()),
     }
-    if compute_ga:
-        totals["ga_rate"] = route_df["ga_expected"].sum() / route_df["n_stops"].sum()
-    return totals, route_df
+
+
+def routes_of(test: pd.DataFrame) -> list[np.ndarray]:
+    d = test[test["Delivery"] == 1].reset_index(drop=True)
+    return d, [np.asarray(ix) for ix in d.groupby("Route ID", sort=True).indices.values() if len(ix) >= 2]
+
+
+def allocate(d, idx, cal, scale=1.0, with_variants=True, ga_seed=None, timing=None):
+    """Widths and centres for every strategy on one route. Returns
+    {name: (centre, width)} and the model's on-time probabilities."""
+    g = {c: d[c].to_numpy()[idx] for c in
+         ["Arrived Time", "Earliest Time", "Latest Time", "window_width", "window_mid",
+          "pred", "pred_blind", "spread", "risk"]}
+    n = len(idx)
+    hist_w, mid, pred = g["window_width"].astype(float), g["window_mid"], g["pred"]
+    budget = hist_w.sum() * scale
+    levels = two.width_grid(budget)
+    P = cal["spread"].matrix(g["spread"], levels)
+
+    def timed(name, fn):
+        t = time.perf_counter()
+        out = fn()
+        if timing is not None:
+            timing.setdefault(name, []).append(time.perf_counter() - t)
+        return out
+
+    plans = {
+        "recentred": (pred, hist_w * scale),
+        "equal_split": (pred, two.equal_split(n, budget)),
+        "proposed": (pred, timed("exact", lambda: two.solve_exact(P, levels, budget))),
+    }
+    expected = {name: cal["spread"].p_within(-w / 2, w / 2, g["spread"]) for name, (_, w) in plans.items()}
+    if with_variants:
+        P_risk = cal["risk"].matrix(g["risk"], levels)
+        plans["risk_strata"] = (pred, two.solve_exact(P_risk, levels, budget))
+        expected["risk_strata"] = cal["risk"].p_within(-plans["risk_strata"][1] / 2,
+                                                       plans["risk_strata"][1] / 2, g["risk"])
+        plans["greedy"] = (pred, timed("greedy", lambda: two.solve_greedy(P, levels, budget)))
+        expected["greedy"] = cal["spread"].p_within(-plans["greedy"][1] / 2, plans["greedy"][1] / 2, g["spread"])
+        plans["oracle"] = (pred, two.oracle_cover(np.abs(g["Arrived Time"] - pred), budget))
+        # earlier design: window-blind arrival model + reorder-risk strata
+        P_blind = cal["blind"].matrix(g["risk"], levels)
+        w_blind = two.solve_exact(P_blind, levels, budget)
+        plans["blind_design"] = (g["pred_blind"], w_blind)
+        expected["blind_design"] = cal["blind"].p_within(-w_blind / 2, w_blind / 2, g["risk"])
+        # model-based score of the historical windows, window-aware and window-blind
+        E, L = g["Earliest Time"], g["Latest Time"]
+        expected["status_quo"] = cal["spread"].p_within(E - pred, L - pred, g["spread"])
+        expected["status_quo_blind"] = cal["blind"].p_within(E - g["pred_blind"], L - g["pred_blind"], g["risk"])
+        expected["recentred_blind"] = cal["blind"].p_within(-hist_w / 2, hist_w / 2, g["risk"])
+        plans["recentred_blind"] = (g["pred_blind"], hist_w)
+    if ga_seed is not None:
+        w_ga = timed("ga", lambda: two.solve_ga(P, levels, budget, seed=ga_seed))
+        plans["ga"] = (pred, w_ga)
+        expected["ga"] = cal["spread"].p_within(-w_ga / 2, w_ga / 2, g["spread"])
+    plans["status_quo"] = (mid, hist_w)
+
+    y = g["Arrived Time"]
+    hits = {}
+    for name, (c, w) in plans.items():
+        assert name == "status_quo" or name.startswith("recentred") or w.sum() <= budget + 1e-6, (name, w.sum(), budget)
+        for lam in LAMBDAS:
+            yy = y + lam * (c - mid)
+            hits[f"{name}|{lam}"] = float((np.abs(yy - c) <= w / 2 + 1e-9).sum())
+    exp_sum = {f"{name}|expected": float(p.sum()) for name, p in expected.items()}
+    widths = {f"{name}|width": float(w.sum()) for name, (_, w) in plans.items()}
+    return {"n": n, "budget": budget, **hits, **exp_sum, **widths}
+
+
+def bootstrap_ci(hits: np.ndarray, n: np.ndarray, rng, n_boot=N_BOOT) -> np.ndarray:
+    """Bootstrap distribution of pooled rates; rows of `hits` are clusters."""
+    k = len(n)
+    out = np.empty((n_boot, hits.shape[1]))
+    for b in range(n_boot):
+        w = np.bincount(rng.integers(0, k, k), minlength=k)
+        out[b] = w @ hits / (w @ n)
+    return out
+
+
+def sign_flip_p(d: np.ndarray, rng, n_perm=N_PERM) -> float:
+    """Two-sided paired permutation test of zero mean difference over routes."""
+    obs = abs(d.sum())
+    nz = d[d != 0]
+    if len(nz) == 0:
+        return 1.0
+    count = 0
+    for start in range(0, n_perm, 10_000):
+        m = min(10_000, n_perm - start)
+        signs = rng.integers(0, 2, (m, len(nz))) * 2 - 1
+        count += int((np.abs(signs @ nz) >= obs - 1e-9).sum())
+    return (count + 1) / (n_perm + 1)
+
+
+def holm(p: dict) -> dict:
+    order = sorted(p, key=p.get)
+    adj, running = {}, 0.0
+    for i, k in enumerate(order):
+        running = max(running, min(1.0, p[k] * (len(order) - i)))
+        adj[k] = running
+    return adj
+
+
+def summarise(route_df: pd.DataFrame, drivers: pd.Series, smoke: bool) -> dict:
+    hit_cols = [c for c in route_df.columns if "|" in c and not c.endswith(("expected", "width"))]
+    mean = route_df.groupby("Route ID")[["n"] + hit_cols].mean()  # average over seeds
+    n = mean["n"].to_numpy()
+    total = n.sum()
+    rates = {c: float(mean[c].sum() / total) for c in hit_cols}
+    # min_count: a strategy run for one seed only (the GA) is NaN, not 0, elsewhere
+    per_seed = route_df.groupby("seed")[["n"] + hit_cols].sum(min_count=1)
+    seed_sd = {c: float((per_seed[c] / per_seed["n"]).std()) for c in hit_cols}
+
+    expected = [c for c in route_df.columns if c.endswith("|expected")]
+    sums = route_df.groupby("seed")[["n"] + expected].sum(min_count=1)
+    exp_rates = {c.split("|")[0]: float((sums[c] / sums["n"]).mean()) for c in expected}
+
+    rng = np.random.default_rng(0)
+    n_boot = 500 if smoke else N_BOOT
+    boot = bootstrap_ci(mean[hit_cols].to_numpy(), n, rng, n_boot)
+    drv = drivers.reindex(mean.index).to_numpy()
+    by_drv = mean.assign(driver=drv).groupby("driver")[["n"] + hit_cols].sum()
+    boot_drv = bootstrap_ci(by_drv[hit_cols].to_numpy(), by_drv["n"].to_numpy(), rng, n_boot)
+
+    def interval(x):
+        return [float(np.percentile(x, 2.5)), float(np.percentile(x, 97.5))]
+
+    col = {c: i for i, c in enumerate(hit_cols)}
+    ci = {c: interval(boot[:, col[c]]) for c in hit_cols}
+    diffs = {}
+    pvals = {}
+    for lam in LAMBDAS:
+        for a, b in [("proposed", "status_quo"), ("proposed", "recentred"), ("proposed", "equal_split"),
+                     ("proposed", "risk_strata"), ("proposed", "greedy"), ("proposed", "blind_design"),
+                     ("risk_strata", "equal_split"),
+                     ("equal_split", "status_quo"), ("recentred", "status_quo")]:
+            ka, kb = f"{a}|{lam}", f"{b}|{lam}"
+            if ka not in col or kb not in col:
+                continue
+            key = f"{a}-{b}|{lam}"
+            delta = boot[:, col[ka]] - boot[:, col[kb]]
+            delta_d = boot_drv[:, col[ka]] - boot_drv[:, col[kb]]
+            diffs[key] = {"diff": rates[ka] - rates[kb], "ci_route": interval(delta), "ci_driver": interval(delta_d)}
+            if lam in (0.0, 1.0):
+                d = (mean[ka] - mean[kb]).to_numpy()
+                pvals[key] = sign_flip_p(d, rng, 2000 if smoke else N_PERM)
+    for key, p in holm(pvals).items():
+        diffs[key]["p_holm"] = p
+    return {"n_routes": int(len(mean)), "n_stops": int(total), "rates": rates, "rates_ci": ci,
+            "rates_seed_sd": seed_sd, "expected_rates": exp_rates, "differences": diffs,
+            "n_test_drivers": int(len(by_drv))}
+
+
+def evaluate_seed(test: pd.DataFrame, val: pd.DataFrame, seed: int, first_seed: int,
+                  smoke: bool, with_ga: bool, log) -> tuple[pd.DataFrame, list[dict], dict]:
+    """Every strategy on every route for one model seed, plus the budget sweep.
+    The genetic algorithm and the timings are taken on the first seed only."""
+    cal = calibrators(val)
+    d, routes = routes_of(test)
+    if smoke:
+        routes = routes[:300]
+    rid = d["Route ID"].to_numpy()
+    rows, sens, timing = [], [], {}
+    for k, idx in enumerate(routes):
+        ga_seed = k if (seed == first_seed and with_ga) else None
+        row = allocate(d, idx, cal, ga_seed=ga_seed, timing=timing if seed == first_seed else None)
+        rows.append({"seed": int(seed), "Route ID": int(rid[idx[0]]), **row})
+    log(f"seed {seed}: {len(routes)} routes done")
+    for scale in BUDGET_SCALES:
+        tot = {}
+        for idx in routes:
+            r = allocate(d, idx, cal, scale=scale, with_variants=False)
+            for k2, v in r.items():
+                tot[k2] = tot.get(k2, 0) + v
+        sens.append({"seed": int(seed), "scale": scale, **tot})
+    log(f"seed {seed}: budget sweep done")
+    return pd.DataFrame(rows), sens, {k: float(np.mean(v)) for k, v in timing.items()}
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--smoke", action="store_true")
-    ap.add_argument("--seeds", type=int, default=5)
-    ap.add_argument("--n_strata", type=int, default=5)
+    ap.add_argument("--no_ga", action="store_true")
+    ap.add_argument("--seeds", help="comma-separated subset of seeds to compute and cache")
+    ap.add_argument("--cache", type=Path, default=ROOT / "results" / "cache")
     args = ap.parse_args()
-
-    with open(RESULTS_METRICS / ("deviation_modeling_results_smoke.json" if args.smoke
-                                  else "deviation_modeling_results.json")) as f:
-        best = json.load(f)
-
-    stop, train, val, test = load_splits()
-    data_t1 = prep_task("T1", train, val, test)
-    data_t2 = prep_task("T2", train, val, test)
-
-    seeds = list(range(2)) if args.smoke else list(range(args.seeds))
-    time_limit = 0.5 if args.smoke else 2.0
-
-    # GA is skipped in --smoke (its per-route cost doesn't scale down with
-    # time_limit_s the way CP-SAT's does, so smoke mode would lose its speed
-    # advantage entirely) but always included in a real run.
-    compute_ga = not args.smoke
-
-    all_totals = []
-    all_route_level = []
-    for seed in seeds:
-        t0 = time.time()
-        totals, route_df = evaluate_one_seed(seed, data_t1, data_t2, best, test,
-                                              n_strata=args.n_strata, budget_scale=1.0,
-                                              time_limit_s=time_limit, compute_ga=compute_ga)
-        print(f"seed={seed} done in {time.time()-t0:.1f}s: {totals}")
-        all_totals.append(totals)
-        route_df["seed"] = seed
-        all_route_level.append(route_df)
-
-    totals_df = pd.DataFrame(all_totals)
-    route_level_df = pd.concat(all_route_level, ignore_index=True)
-
-    # paired statistical tests across seeds: optimized vs each baseline
-    # (greedy_rate/ga_rate included -- this is the exact-vs-heuristic ablation),
-    # Holm-Bonferroni corrected across the family (same convention as the T1/T2
-    # method comparison in run_deviation_modeling.py).
-    base_cols = ["status_quo_rate", "equal_split_rate", "recenter_only_rate", "greedy_rate"]
-    if compute_ga:
-        base_cols.append("ga_rate")
-    pvals = {}
-    for base_col in base_cols:
-        a = totals_df["optimized_rate"].values
-        b = totals_df[base_col].values
-        if len(a) >= 6:
-            stat, p = stats.wilcoxon(a, b)
-        else:
-            stat, p = stats.ttest_rel(a, b)
-        pvals[base_col] = {"stat": float(stat), "p": float(p)}
-
-    raw_p = {k: v["p"] for k, v in pvals.items()}
-    sorted_cols = sorted(raw_p, key=lambda c: raw_p[c])
-    m = len(sorted_cols)
-    holm, running_max = {}, 0.0
-    for i, col in enumerate(sorted_cols):
-        running_max = max(running_max, min(1.0, raw_p[col] * (m - i)))
-        holm[col] = running_max
-    for col in pvals:
-        pvals[col]["p_holm"] = holm[col]
-
-    out = {
-        "per_seed_totals": totals_df.to_dict(orient="records"),
-        "summary_mean": totals_df.mean(numeric_only=True).to_dict(),
-        "summary_std": totals_df.std(numeric_only=True).to_dict(),
-        "paired_tests_optimized_vs_baseline": pvals,
-    }
     suffix = "_smoke" if args.smoke else ""
+    t0 = time.time()
+    log = lambda m: print(f"{time.time() - t0:6.0f}s  {m}", flush=True)
+
+    val_all = pd.read_parquet(RESULTS_PRED / f"val_predictions{suffix}.parquet")
+    test_all = pd.read_parquet(RESULTS_PRED / f"test_predictions{suffix}.parquet")
+    seeds = sorted(test_all["seed"].unique())
+    drivers = test_all.groupby("Route ID")["Driver ID"].first()
+
+    cache = args.cache / ("eval_smoke" if args.smoke else "eval")
+    cache.mkdir(parents=True, exist_ok=True)
+    todo = [int(x) for x in args.seeds.split(",")] if args.seeds else seeds
+    for seed in todo:
+        rows_path, extra_path = cache / f"rows_seed{seed}.parquet", cache / f"extra_seed{seed}.json"
+        if rows_path.exists() and extra_path.exists():
+            continue
+        rows, sens, timing = evaluate_seed(test_all[test_all["seed"] == seed], val_all[val_all["seed"] == seed],
+                                           seed, seeds[0], args.smoke, not args.no_ga, log)
+        rows.to_parquet(rows_path, index=False)
+        extra_path.write_text(json.dumps({"sens": sens, "timing": timing}, default=float))
+    if len(todo) < len(seeds):
+        return
+    route_df = pd.concat([pd.read_parquet(cache / f"rows_seed{s}.parquet") for s in seeds], ignore_index=True)
+    extras = [json.loads((cache / f"extra_seed{s}.json").read_text()) for s in seeds]
+    sens = [r for e in extras for r in e["sens"]]
+    timing = extras[0]["timing"]
+    out = summarise(route_df, drivers, args.smoke)
+
+    sens_df = pd.DataFrame(sens).groupby("scale").mean(numeric_only=True)
+    out["budget_sensitivity"] = {
+        str(s): {f"{name}|{lam}": float(r[f"{name}|{lam}"] / r["n"])
+                 for name in ["proposed", "equal_split", "recentred"] for lam in (0.0, 1.0)}
+        for s, r in sens_df.iterrows()}
+    first = route_df[route_df["seed"] == seeds[0]]
+    out["budget_used"] = {name: float(first[f"{name}|width"].sum() / first["budget"].sum())
+                          for name in ["proposed", "equal_split", "risk_strata", "greedy"]}
+    out["seconds_per_route"] = timing
+
+    # CP-SAT cross-check of the dynamic programme on a sample of real routes
+    cal = calibrators(val_all[val_all["seed"] == seeds[0]])
+    d, routes = routes_of(test_all[test_all["seed"] == seeds[0]])
+    sample = np.random.default_rng(0).choice(len(routes), size=min(len(routes), 20 if args.smoke else 500), replace=False)
+    mismatches = 0
+    for k in sample:
+        idx = routes[k]
+        spread = d["spread"].to_numpy()[idx]
+        budget = d["window_width"].to_numpy()[idx].sum()
+        levels = two.width_grid(budget)
+        P = cal["spread"].matrix(spread, levels)
+        value = np.rint(P * two.SCALE)
+        col = lambda w: np.rint((w - two.MIN_WIDTH) / two.WIDTH_STEP).astype(int)
+        a = value[np.arange(len(idx)), col(two.solve_exact(P, levels, budget))].sum()
+        b = value[np.arange(len(idx)), col(two.solve_cpsat(P, levels, budget))].sum()
+        mismatches += int(a != b)
+    out["cpsat_check"] = {"routes": int(len(sample)), "objective_mismatches": mismatches}
+
+    route_df.to_parquet(RESULTS_METRICS / f"timewindow_route_level{suffix}.parquet", index=False)
     with open(RESULTS_METRICS / f"timewindow_evaluation{suffix}.json", "w") as f:
-        json.dump(out, f, indent=2, default=str)
-    route_level_df.to_csv(RESULTS_METRICS / f"timewindow_route_level{suffix}.csv", index=False)
-    print(json.dumps(out["summary_mean"], indent=2))
-    print(json.dumps(pvals, indent=2))
+        json.dump(out, f, indent=2)
+    log("saved")
+    for lam in (0.0, 1.0):
+        log(f"lambda={lam}: " + "  ".join(f"{k.split('|')[0]}={v * 100:.2f}"
+                                           for k, v in out["rates"].items() if k.endswith(f"|{lam}")))
+    log("expected: " + "  ".join(f"{k}={v * 100:.2f}" for k, v in out["expected_rates"].items()))
 
 
 if __name__ == "__main__":

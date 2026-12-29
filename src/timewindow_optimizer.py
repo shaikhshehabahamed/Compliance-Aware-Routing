@@ -1,387 +1,257 @@
 """
-Part A: Compliance-aware time-window budget allocation.
+Time-window reallocation: calibrated on-time probabilities and allocation
+of each route's existing window budget.
 
-Setting. For a delivery route, the dispatcher currently promises each stop a
-time window [Earliest, Latest]. We hold the SEQUENCE fixed (as historically
-planned) and ask a narrower, fully data-grounded question: given the SAME
-total promised-window "budget" (sum of historical window widths on that
-route -- no extra generosity handed out), how should that budget be spread
-across stops to maximize the expected number of on-time arrivals?
+For a route with stops i = 1..n the budget is B = sum_i (L_i - E_i), the
+minutes already promised. Each stop receives one width w_j from a 15-minute
+grid, its window is centred on the predicted arrival time, and the widths may
+not exceed B in total. Maximising the expected number of on-time stops is a
+multiple-choice knapsack problem, solved here exactly by dynamic programming
+over the grid (solve_exact), with CP-SAT (solve_cpsat), a greedy heuristic
+and a genetic algorithm available for comparison.
 
-Why this is a sound counterfactual. The arrival-time model (T2) is trained
-WITHOUT the historical window as an input (see features.py), so it predicts
-when a stop will actually be reached as a function of planning-time-only
-information. That prediction, plus an empirical residual (uncertainty)
-distribution estimated on a held-out calibration split, lets us score ANY
-candidate window width for ANY stop without ever needing to have observed
-that exact window historically.
-
-Method. Discretize width into a grid; for each (stop, width) pair compute
-predicted P(on time) from the calibrated residual model; solve the resulting
-multiple-choice knapsack (one width level per stop, total width <= budget,
-maximize expected on-time count) EXACTLY with OR-Tools CP-SAT.
+Calibrators turn an arrival prediction into P(on time | width):
+  SpreadCalibrator  residuals scaled by a predicted per-stop spread
+                    (proposed)
+  StratumCalibrator residuals pooled within quantile strata of a score,
+                    here the T1 reorder probability (earlier design)
+Both are fitted on the validation weeks only.
 """
 from __future__ import annotations
 
 import numpy as np
-import pandas as pd
-from ortools.sat.python import cp_model
 
-MIN_WIDTH = 15.0     # minutes; realistic operational floor
-MAX_WIDTH = 1200.0   # minutes (20h); realistic operational ceiling, well above P99
-WIDTH_STEP = 15.0     # discretization granularity (minutes)
-SCALE = 10_000        # CP-SAT needs integers; scale probabilities to this resolution
-
-
-def width_grid(budget: float, n_stops: int) -> np.ndarray:
-    hi = min(MAX_WIDTH, max(MIN_WIDTH, budget))  # no single stop needs more than the whole budget
-    levels = np.arange(MIN_WIDTH, hi + WIDTH_STEP, WIDTH_STEP)
-    return levels
+MIN_WIDTH = 15.0     # minutes
+MAX_WIDTH = 1200.0   # minutes
+WIDTH_STEP = 15.0    # grid spacing, minutes
+SCALE = 10_000       # probability resolution of the integer solvers
+_NEG = -(10 ** 15)
 
 
-class ResidualCalibrator:
-    """Stratified empirical distribution of |actual - predicted| arrival
-    time, fit ONLY on a calibration split (the validation weeks), stratified
-    by decile of an independent risk score (T1-predicted reorder
-    probability). Never touches the test split during fitting."""
+def width_grid(budget: float) -> np.ndarray:
+    hi = min(MAX_WIDTH, max(MIN_WIDTH, budget))
+    return np.arange(MIN_WIDTH, hi + WIDTH_STEP, WIDTH_STEP)
+
+
+class SpreadCalibrator:
+    """Empirical CDF of the standardised residual r / s, where r = actual minus
+    predicted arrival and s is the predicted spread of the stop."""
+
+    def fit(self, residual: np.ndarray, spread: np.ndarray) -> "SpreadCalibrator":
+        self.z_ = np.sort(np.asarray(residual) / np.asarray(spread))
+        return self
+
+    def p_within(self, lower: np.ndarray, upper: np.ndarray, spread: np.ndarray) -> np.ndarray:
+        """P(lower <= r <= upper) for offsets from the predicted arrival."""
+        hi = np.searchsorted(self.z_, upper / spread, side="right")
+        lo = np.searchsorted(self.z_, lower / spread, side="left")
+        return (hi - lo) / len(self.z_)
+
+    def matrix(self, spread: np.ndarray, levels: np.ndarray) -> np.ndarray:
+        """n_stops x n_levels matrix of P(on time) for centred windows."""
+        half = levels[None, :] / 2.0 / np.asarray(spread)[:, None]
+        hi = np.searchsorted(self.z_, half, side="right")
+        lo = np.searchsorted(self.z_, -half, side="left")
+        return (hi - lo) / len(self.z_)
+
+
+class StratumCalibrator:
+    """Empirical CDF of the residual within quantile strata of a score."""
 
     def __init__(self, n_strata: int = 5):
         self.n_strata = n_strata
-        self.bin_edges_: np.ndarray | None = None
-        self.abs_resid_by_stratum_: dict[int, np.ndarray] = {}
-        self.signed_resid_by_stratum_: dict[int, np.ndarray] = {}
 
-    def fit(self, risk_score: np.ndarray, residual: np.ndarray):
-        self.bin_edges_ = np.quantile(risk_score, np.linspace(0, 1, self.n_strata + 1))
-        self.bin_edges_[0] -= 1e-9
-        self.bin_edges_[-1] += 1e-9
-        strata = np.digitize(risk_score, self.bin_edges_[1:-1])
+    def fit(self, residual: np.ndarray, score: np.ndarray) -> "StratumCalibrator":
+        self.edges_ = np.quantile(score, np.linspace(0, 1, self.n_strata + 1))[1:-1]
+        strata = self.stratum_of(score)
+        self.resid_ = {}
         for s in range(self.n_strata):
             vals = residual[strata == s]
-            fallback = len(vals) <= 5
-            self.abs_resid_by_stratum_[s] = np.sort(np.abs(vals if not fallback else residual))
-            self.signed_resid_by_stratum_[s] = np.sort(vals if not fallback else residual)
+            self.resid_[s] = np.sort(vals if len(vals) > 5 else residual)
         return self
 
-    def stratum_of(self, risk_score: np.ndarray) -> np.ndarray:
-        return np.digitize(risk_score, self.bin_edges_[1:-1])
+    def stratum_of(self, score: np.ndarray) -> np.ndarray:
+        return np.digitize(score, self.edges_)
 
-    def p_on_time(self, half_width: np.ndarray, stratum: np.ndarray) -> np.ndarray:
-        """Convenience wrapper for a window SYMMETRIC around the model's
-        prediction (offsets [-half_width, +half_width]). This is what every
-        counterfactual method in this project actually uses, since we always
-        recentre candidate windows at the predicted arrival time. It is
-        NOT valid for the historical status-quo window, whose centre is the
-        dispatcher's own midpoint, not the model's prediction -- use
-        p_within_offsets for that (see run_timewindow_evaluation.py)."""
-        return self.p_within_offsets(-half_width, half_width, stratum)
-
-    def p_within_offsets(self, lower_offset: np.ndarray, upper_offset: np.ndarray,
-                          stratum: np.ndarray) -> np.ndarray:
-        """General form: P(lower_offset <= residual <= upper_offset | stratum),
-        where residual = true_arrival - predicted_arrival. Handles windows
-        that are NOT centred on the prediction (e.g. the real historical
-        window, centred on whatever the dispatcher originally set)."""
-        out = np.empty(len(lower_offset))
-        for s in np.unique(stratum):
-            mask = stratum == s
-            signed = self.signed_resid_by_stratum_[s]
-            hi = np.searchsorted(signed, upper_offset[mask], side="right")
-            lo = np.searchsorted(signed, lower_offset[mask], side="left")
-            out[mask] = (hi - lo) / len(signed)
+    def p_within(self, lower: np.ndarray, upper: np.ndarray, score: np.ndarray) -> np.ndarray:
+        strata = self.stratum_of(score)
+        out = np.empty(len(strata))
+        for s in np.unique(strata):
+            m = strata == s
+            r = self.resid_[s]
+            out[m] = (np.searchsorted(r, upper[m], side="right")
+                      - np.searchsorted(r, lower[m], side="left")) / len(r)
         return out
 
-
-def build_probability_matrix(pred_arrival: np.ndarray, budget: float,
-                              calibrator: ResidualCalibrator, risk_score: np.ndarray):
-    """Shared by the exact (CP-SAT) and greedy allocators below: an n_stops x
-    n_levels matrix of P(on time) for each candidate width level on the same
-    discretization grid, both centred at the model's prediction. Factored out
-    so the exact/greedy comparison (see greedy_allocation) differs ONLY in
-    the allocation algorithm, never in the inputs it optimizes over."""
-    n = len(pred_arrival)
-    levels = width_grid(budget, n)
-    strata = calibrator.stratum_of(risk_score)
-    P = np.zeros((n, len(levels)))
-    for j, w in enumerate(levels):
-        half = np.full(n, w / 2.0)
-        P[:, j] = calibrator.p_on_time(half, strata)
-    return levels, P
+    def matrix(self, score: np.ndarray, levels: np.ndarray) -> np.ndarray:
+        strata = self.stratum_of(score)
+        rows = {}
+        for s in np.unique(strata):
+            r = self.resid_[s]
+            rows[s] = (np.searchsorted(r, levels / 2.0, side="right")
+                       - np.searchsorted(r, -levels / 2.0, side="left")) / len(r)
+        return np.stack([rows[s] for s in strata])
 
 
-def solve_route_allocation(pred_arrival: np.ndarray, budget: float,
-                            calibrator: ResidualCalibrator, risk_score: np.ndarray,
-                            time_limit_s: float = 2.0) -> dict:
-    """One (Route,Week) instance. Returns chosen widths and expected on-time count."""
-    n = len(pred_arrival)
-    levels, P = build_probability_matrix(pred_arrival, budget, calibrator, risk_score)
-    strata = calibrator.stratum_of(risk_score)  # only needed by the infeasible-budget fallback below
-    P_scaled = np.round(P * SCALE).astype(int)
-
-    model = cp_model.CpModel()
-    x = {}
-    for i in range(n):
-        for j in range(len(levels)):
-            x[i, j] = model.NewBoolVar(f"x_{i}_{j}")
-        model.Add(sum(x[i, j] for j in range(len(levels))) == 1)
-
-    budget_units = int(round(budget))
-    model.Add(sum(int(levels[j]) * x[i, j] for i in range(n) for j in range(len(levels))) <= budget_units)
-    model.Maximize(sum(int(P_scaled[i, j]) * x[i, j] for i in range(n) for j in range(len(levels))))
-
-    solver = cp_model.CpSolver()
-    solver.parameters.max_time_in_seconds = time_limit_s
-    solver.parameters.num_search_workers = 4
-    status = solver.Solve(model)
-
-    if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
-        # infeasible (budget too small for even MIN_WIDTH per stop) -> fall back to
-        # equal split of the budget, floored at 0
-        chosen_widths = np.full(n, max(0.0, budget / n))
-        expected_on_time = calibrator.p_on_time(chosen_widths / 2.0, strata).sum()
-        return {"widths": chosen_widths, "expected_on_time": float(expected_on_time),
-                "status": "infeasible_fallback"}
-
-    chosen_widths = np.zeros(n)
-    for i in range(n):
-        for j in range(len(levels)):
-            if solver.Value(x[i, j]) == 1:
-                chosen_widths[i] = levels[j]
-    expected_on_time = solver.ObjectiveValue() / SCALE
-    return {"widths": chosen_widths, "expected_on_time": float(expected_on_time),
-            "status": "optimal" if status == cp_model.OPTIMAL else "feasible"}
+def _grid_units(levels: np.ndarray, budget: float) -> tuple[np.ndarray, int]:
+    w = np.rint(levels / WIDTH_STEP).astype(np.int64)
+    return w, int(np.floor(budget / WIDTH_STEP + 1e-9))
 
 
-def oracle_allocation(pred_arrival: np.ndarray, true_arrival: np.ndarray, budget: float,
-                       time_limit_s: float = 2.0) -> dict:
-    """Hindsight upper bound for solve_route_allocation: given the SAME width
-    grid and SAME total budget as every other method, and (unlike every
-    other method) the TRUE arrival times, what is the best achievable count
-    of on-time stops? This is a deterministic 0/1 multi-choice knapsack (a
-    width level either covers the true arrival or it doesn't -- no
-    probability involved, since hindsight has no uncertainty left), solved
-    exactly with the same CP-SAT approach as solve_route_allocation so the
-    comparison uses an identical feasible set (same MIN_WIDTH floor, same
-    discretization). A "fund cheapest-to-guarantee stops first, leave
-    whatever's left at zero" greedy is WRONG here: it can leave stops below
-    MIN_WIDTH -- a width no other method is ever allowed to choose -- which
-    lets a few over-funded stops starve the rest and can push the aggregate
-    BELOW non-oracle strategies. Solving the identical knapsack instead
-    guarantees oracle >= every other strategy on this budget, as an upper
-    bound must be."""
-    n = len(pred_arrival)
-    levels = width_grid(budget, n)
-    n_levels = len(levels)
-    need = np.abs(true_arrival - pred_arrival)  # half-width required to cover the true arrival
-    hit = (levels[None, :] / 2.0) >= need[:, None]  # n x n_levels: would this level be on time?
-
-    model = cp_model.CpModel()
-    x = {}
-    for i in range(n):
-        for j in range(n_levels):
-            x[i, j] = model.NewBoolVar(f"x_{i}_{j}")
-        model.Add(sum(x[i, j] for j in range(n_levels)) == 1)
-    budget_units = int(round(budget))
-    model.Add(sum(int(levels[j]) * x[i, j] for i in range(n) for j in range(n_levels)) <= budget_units)
-    model.Maximize(sum(int(hit[i, j]) * x[i, j] for i in range(n) for j in range(n_levels)))
-
-    solver = cp_model.CpSolver()
-    solver.parameters.max_time_in_seconds = time_limit_s
-    solver.parameters.num_search_workers = 4
-    status = solver.Solve(model)
-
-    if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
-        chosen_widths = np.full(n, max(0.0, budget / n))
-        true_on_time = float(((chosen_widths / 2.0) >= need).sum())
-        return {"widths": chosen_widths, "true_on_time_count": true_on_time,
-                "status": "infeasible_fallback"}
-
-    chosen_widths = np.zeros(n)
-    for i in range(n):
-        for j in range(n_levels):
-            if solver.Value(x[i, j]) == 1:
-                chosen_widths[i] = levels[j]
-    true_on_time = float(solver.ObjectiveValue())
-    return {"widths": chosen_widths, "true_on_time_count": true_on_time,
-            "status": "optimal" if status == cp_model.OPTIMAL else "feasible"}
-
-
-def greedy_allocation(pred_arrival: np.ndarray, budget: float,
-                       calibrator: ResidualCalibrator, risk_score: np.ndarray) -> dict:
-    """Ablation baseline for solve_route_allocation: a standard discrete
-    greedy / water-filling heuristic on the EXACT SAME (stop, width-level)
-    probability grid built by build_probability_matrix. Every stop starts at
-    the cheapest level (MIN_WIDTH); repeatedly spend one more WIDTH_STEP of
-    budget on whichever stop currently gets the largest probability gain
-    from its next available level, until the budget runs out, no stop can
-    be upgraded further, or the best available gain is <= 0. No external
-    solver, no optimality guarantee -- this answers the reviewer question
-    "why not just do this instead of an ILP solve" directly, on identical
-    inputs, so any gap measured against solve_route_allocation is
-    attributable purely to exact vs. greedy allocation."""
-    n = len(pred_arrival)
-    levels, P = build_probability_matrix(pred_arrival, budget, calibrator, risk_score)
-    n_levels = len(levels)
-
-    cur_level = np.zeros(n, dtype=int)
-    remaining = budget - float(levels[0]) * n
-    if remaining < 0:
-        # even MIN_WIDTH per stop exceeds budget -- same fallback as the
-        # exact solver's infeasible branch, for a like-for-like comparison
-        strata = calibrator.stratum_of(risk_score)
-        chosen_widths = np.full(n, max(0.0, budget / n))
-        expected_on_time = calibrator.p_on_time(chosen_widths / 2.0, strata).sum()
-        return {"widths": chosen_widths, "expected_on_time": float(expected_on_time),
-                "status": "infeasible_fallback"}
-
-    while remaining >= WIDTH_STEP - 1e-9:
-        can_upgrade = cur_level < (n_levels - 1)
-        if not np.any(can_upgrade):
-            break
-        idx = np.where(can_upgrade)[0]
-        gains = P[idx, cur_level[idx] + 1] - P[idx, cur_level[idx]]
-        best_local = int(np.argmax(gains))
-        if gains[best_local] <= 0:
-            break  # no remaining upgrade improves expected on-time -- stop spending
-        cur_level[idx[best_local]] += 1
-        remaining -= WIDTH_STEP
-
-    chosen_widths = levels[cur_level]
-    expected_on_time = float(P[np.arange(n), cur_level].sum())
-    return {"widths": chosen_widths, "expected_on_time": expected_on_time, "status": "greedy"}
-
-
-def equal_split_allocation(n: int, budget: float) -> np.ndarray:
-    """Equal split, discretized to the SAME width grid solve_route_allocation
-    and greedy_allocation must use. Earlier this returned a continuous
-    budget/n width, which gave it an unfair advantage over the grid-limited
-    allocators (needed for exact optimization to be tractable) -- occasionally
-    letting naive equal-split score above the exact optimizer purely from
-    finer-grained rounding, not from a smarter allocation. Discretizing here
-    too makes "optimized >= equal_split" a guaranteed property (equal_split's
-    output becomes a valid candidate the exact solver's search always covers)
-    instead of something that has to be explained away.
-
-    Every stop gets the same base grid level (the largest level `n` of them
-    fit inside budget); leftover budget from flooring to the grid is spent
-    by bumping one grid step onto as many stops as it covers, in index order
-    -- this stays "equal, non-risk-informed" (all but a few stops share the
-    exact same width) while respecting the discretization."""
-    levels = width_grid(budget, n)
-    affordable = levels[levels * n <= budget]
-    if len(affordable) == 0:
-        # even the cheapest grid level doesn't fit every stop -- same
-        # degenerate case the exact/greedy allocators fall back on: plain
-        # continuous equal split, ungridded, for consistency across methods
-        return np.full(n, max(0.0, budget / n))
-    base = affordable[-1]
-    widths = np.full(n, base)
-    leftover = budget - base * n
-    n_bumps = int(leftover // WIDTH_STEP)
-    for i in range(min(n_bumps, n)):
-        if widths[i] + WIDTH_STEP <= levels[-1]:
-            widths[i] += WIDTH_STEP
+def equal_split(n: int, budget: float) -> np.ndarray:
+    """Same width for every stop (largest grid level that fits), leftover grid
+    steps handed to the first stops. Uses the same grid as the optimisers, so
+    the exact optimum is never below it on the calibrated objective."""
+    levels = width_grid(budget)
+    fits = levels[levels * n <= budget + 1e-9]
+    if len(fits) == 0:
+        return np.full(n, budget / n)
+    widths = np.full(n, fits[-1])
+    extra = int((budget - fits[-1] * n + 1e-9) // WIDTH_STEP)
+    bump = min(extra, n)
+    widths[:bump] = np.minimum(widths[:bump] + WIDTH_STEP, levels[-1])
     return widths
 
 
-def ga_allocation(pred_arrival: np.ndarray, budget: float,
-                   calibrator: ResidualCalibrator, risk_score: np.ndarray,
-                   population_size: int = 30, generations: int = 40,
-                   crossover_rate: float = 0.8, mutation_rate: float = 0.1,
-                   tournament_size: int = 3, elitism: int = 2,
-                   seed: int = 0) -> dict:
-    """Supplementary robustness check (not a proposed method): does a
-    population-based metaheuristic reach solutions competitive with exact
-    CP-SAT optimization on the IDENTICAL discretized (stop, width-level)
-    probability grid build_probability_matrix produces? Genetic algorithm,
-    not particle swarm, because this is a discrete multiple-choice knapsack
-    -- PSO is fundamentally a continuous-optimization method and would need
-    a non-standard discrete adaptation, whereas integer-encoded GAs are the
-    long-established, natural fit for knapsack-family combinatorial problems.
+def solve_exact(P: np.ndarray, levels: np.ndarray, budget: float) -> np.ndarray:
+    """Exact multiple-choice knapsack by dynamic programming in grid units.
+    Returns one width per stop; falls back to an equal split when even the
+    minimum width for every stop exceeds the budget."""
+    n, m = P.shape
+    w, cap = _grid_units(levels, budget)
+    if w[0] * n > cap:
+        return np.full(n, budget / n)
+    value = np.rint(P * SCALE).astype(np.int64)
+    m = int(np.searchsorted(w, cap, side="right"))       # levels that fit at all
+    f = np.full(cap + 1, _NEG, dtype=np.int64)
+    f[0] = 0
+    choice = np.zeros((n, cap + 1), dtype=np.int16)
+    idx = np.arange(cap + 1)[None, :] - w[:m][:, None]   # predecessor capacity
+    ok = idx >= 0
+    idx = np.where(ok, idx, 0)
+    for i in range(n):
+        g = np.where(ok, f[idx] + value[i, :m][:, None], _NEG)
+        choice[i] = np.argmax(g, axis=0)
+        f = g[choice[i], np.arange(cap + 1)]
+    c = int(np.argmax(f))
+    out = np.zeros(n)
+    for i in range(n - 1, -1, -1):
+        j = choice[i, c]
+        out[i] = levels[j]
+        c -= w[j]
+    return out
 
-    Encoding: one gene per stop, indexing into `levels` (same grid the exact
-    and greedy allocators use). Tournament selection, uniform crossover,
-    per-gene mutation, elitism. Infeasible offspring are repaired (not
-    penalised) by repeatedly downgrading whichever gene has the LOWEST
-    value-lost-per-width-freed ratio until the budget constraint holds --
-    the standard repair strategy for knapsack GAs (e.g. Chu & Beasley 1997),
-    which keeps every evaluated individual feasible instead of wasting
-    search on infeasible directions.
 
-    Fixed, standard-ish hyperparameters throughout -- this deliberately does
-    NOT get its own hyperparameter search. That would be a materially larger
-    undertaking (and an odd asymmetry against the zero-hyperparameter exact
-    solver) without changing the question this baseline exists to answer:
-    given a REASONABLY configured metaheuristic, does it beat, match, or
-    trail exact optimization on this problem size?"""
-    n = len(pred_arrival)
-    levels, P = build_probability_matrix(pred_arrival, budget, calibrator, risk_score)
-    n_levels = len(levels)
+def solve_cpsat(P: np.ndarray, levels: np.ndarray, budget: float,
+                time_limit_s: float = 10.0) -> np.ndarray:
+    """Same problem solved as a constraint programme (used to verify
+    solve_exact)."""
+    from ortools.sat.python import cp_model
 
+    n, m = P.shape
+    w, cap = _grid_units(levels, budget)
+    if w[0] * n > cap:
+        return np.full(n, budget / n)
+    value = np.rint(P * SCALE).astype(int)
+    model = cp_model.CpModel()
+    x = [[model.NewBoolVar(f"x{i}_{j}") for j in range(m)] for i in range(n)]
+    for i in range(n):
+        model.AddExactlyOne(x[i])
+    model.Add(sum(int(w[j]) * x[i][j] for i in range(n) for j in range(m)) <= cap)
+    model.Maximize(sum(int(value[i, j]) * x[i][j] for i in range(n) for j in range(m)))
+    solver = cp_model.CpSolver()
+    solver.parameters.max_time_in_seconds = time_limit_s
+    solver.parameters.num_search_workers = 4
+    status = solver.Solve(model)
+    if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+        raise RuntimeError("CP-SAT found no solution")
+    return np.array([levels[next(j for j in range(m) if solver.Value(x[i][j]))] for i in range(n)])
+
+
+def solve_greedy(P: np.ndarray, levels: np.ndarray, budget: float) -> np.ndarray:
+    """Water-filling: start every stop at the minimum width and repeatedly give
+    one grid step to the stop with the largest gain in P."""
+    n, m = P.shape
+    w, cap = _grid_units(levels, budget)
+    if w[0] * n > cap:
+        return np.full(n, budget / n)
+    lvl = np.zeros(n, dtype=int)
+    remaining = cap - int(w[0]) * n
+    rows = np.arange(n)
+    while remaining > 0:
+        nxt = np.minimum(lvl + 1, m - 1)
+        gain = np.where(lvl < m - 1, P[rows, nxt] - P[rows, lvl], -np.inf)
+        i = int(np.argmax(gain))
+        if gain[i] <= 0:
+            break
+        lvl[i] += 1
+        remaining -= 1
+    return levels[lvl]
+
+
+def solve_ga(P: np.ndarray, levels: np.ndarray, budget: float, seed: int = 0,
+             population_size: int = 30, generations: int = 40,
+             crossover_rate: float = 0.8, mutation_rate: float = 0.1,
+             tournament_size: int = 3, elitism: int = 2) -> np.ndarray:
+    """Genetic algorithm with fixed, standard settings on the same grid:
+    integer genes (one width level per stop), tournament selection, uniform
+    crossover, random-reset mutation, elitism, and a repair step that lowers
+    the gene losing the least probability per minute (Chu and Beasley, 1998)."""
+    n, m = P.shape
     if levels[0] * n > budget:
-        # even the cheapest level for every stop exceeds budget -- same
-        # fallback the exact/greedy allocators use, for a fair comparison
-        strata = calibrator.stratum_of(risk_score)
-        chosen_widths = np.full(n, max(0.0, budget / n))
-        expected_on_time = calibrator.p_on_time(chosen_widths / 2.0, strata).sum()
-        return {"widths": chosen_widths, "expected_on_time": float(expected_on_time),
-                "status": "infeasible_fallback"}
-
+        return np.full(n, budget / n)
     rng = np.random.default_rng(seed)
-    idx_n = np.arange(n)
+    idx = np.arange(n)
 
-    def repair(ind: np.ndarray) -> np.ndarray:
+    def repair(ind):
         ind = ind.copy()
         total = levels[ind].sum()
-        while total > budget:
-            can_downgrade = ind > 0
-            if not np.any(can_downgrade):
-                break  # degenerate case already handled above; defensive only
-            j = np.where(can_downgrade)[0]
-            loss = P[j, ind[j]] - P[j, ind[j] - 1]                 # value given up
-            width_freed = levels[ind[j]] - levels[ind[j] - 1]      # budget recovered
-            density = loss / np.maximum(width_freed, 1e-9)
-            worst = j[np.argmin(density)]                          # cheapest to downgrade
-            ind[worst] -= 1
-            total -= width_freed[np.argmin(density)]
+        while total > budget + 1e-9:
+            j = np.where(ind > 0)[0]
+            freed = levels[ind[j]] - levels[ind[j] - 1]
+            k = int(np.argmin((P[j, ind[j]] - P[j, ind[j] - 1]) / freed))
+            ind[j[k]] -= 1
+            total -= freed[k]
         return ind
 
-    def random_individual() -> np.ndarray:
-        return repair(rng.integers(0, n_levels, size=n))
-
-    def fitness(pop: np.ndarray) -> np.ndarray:
-        return P[idx_n[None, :], pop].sum(axis=1)
-
-    population = np.stack([random_individual() for _ in range(population_size)])
-    fits = fitness(population)
-    best_i = int(np.argmax(fits))
-    best_ind, best_fit = population[best_i].copy(), float(fits[best_i])
-
+    pop = np.stack([repair(rng.integers(0, m, size=n)) for _ in range(population_size)])
+    fit = P[idx[None, :], pop].sum(axis=1)
+    best, best_fit = pop[int(np.argmax(fit))].copy(), float(fit.max())
     for _ in range(generations):
-        order = np.argsort(-fits)
-        new_pop = [population[order[i]].copy() for i in range(min(elitism, population_size))]
-
-        while len(new_pop) < population_size:
-            i1 = rng.integers(0, population_size, size=tournament_size)
-            i2 = rng.integers(0, population_size, size=tournament_size)
-            p1 = population[i1[np.argmax(fits[i1])]]
-            p2 = population[i2[np.argmax(fits[i2])]]
-            if rng.random() < crossover_rate:
-                mask = rng.random(n) < 0.5
-                child = np.where(mask, p1, p2)
-            else:
-                child = p1.copy()
-            mut_mask = rng.random(n) < mutation_rate
-            if np.any(mut_mask):
+        order = np.argsort(-fit)
+        new = [pop[order[i]].copy() for i in range(elitism)]
+        while len(new) < population_size:
+            a = rng.integers(0, population_size, size=tournament_size)
+            b = rng.integers(0, population_size, size=tournament_size)
+            p1, p2 = pop[a[np.argmax(fit[a])]], pop[b[np.argmax(fit[b])]]
+            child = np.where(rng.random(n) < 0.5, p1, p2) if rng.random() < crossover_rate else p1.copy()
+            mut = rng.random(n) < mutation_rate
+            if mut.any():
                 child = child.copy()
-                child[mut_mask] = rng.integers(0, n_levels, size=int(mut_mask.sum()))
-            new_pop.append(repair(child))
+                child[mut] = rng.integers(0, m, size=int(mut.sum()))
+            new.append(repair(child))
+        pop = np.stack(new)
+        fit = P[idx[None, :], pop].sum(axis=1)
+        if fit.max() > best_fit:
+            best_fit, best = float(fit.max()), pop[int(np.argmax(fit))].copy()
+    return levels[best]
 
-        population = np.stack(new_pop[:population_size])
-        fits = fitness(population)
-        gen_best_i = int(np.argmax(fits))
-        if fits[gen_best_i] > best_fit:
-            best_fit, best_ind = float(fits[gen_best_i]), population[gen_best_i].copy()
 
-    chosen_widths = levels[best_ind]
-    return {"widths": chosen_widths, "expected_on_time": best_fit, "status": "ga"}
+def oracle_cover(abs_error: np.ndarray, budget: float) -> np.ndarray:
+    """Hindsight bound for width allocation around the same predictions: each
+    stop needs the smallest grid width covering its realised error, and as many
+    stops as possible are covered (cheapest first), the rest get the minimum."""
+    n = len(abs_error)
+    levels = width_grid(budget)
+    need = np.maximum(np.ceil(2 * abs_error / WIDTH_STEP - 1e-9) * WIDTH_STEP, MIN_WIDTH)
+    widths = np.full(n, levels[0])
+    spare = budget - widths.sum()
+    if spare < 0:
+        return np.full(n, budget / n)
+    for i in np.argsort(need, kind="stable"):
+        extra = need[i] - levels[0]
+        if need[i] > levels[-1] or extra > spare + 1e-9:
+            continue
+        widths[i] = need[i]
+        spare -= extra
+    return widths

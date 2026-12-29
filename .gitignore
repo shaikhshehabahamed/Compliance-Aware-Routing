@@ -1,0 +1,4 @@
+results/cache/
+results/predictions/
+results/**/*_smoke*
+__pycache__/

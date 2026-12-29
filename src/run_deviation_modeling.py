@@ -1,12 +1,26 @@
 """
-Orchestrates Part 1: train/tune/compare 5 ML methods on 2 prediction tasks
-(T1 = will this stop be reordered; T2 = predicted arrival time), select the
-best method per task, evaluate across multiple random seeds on the held-out
-test weeks, and run pairwise statistical significance tests between methods.
+Part 1: tune the models on the validation weeks, evaluate them on the test
+weeks over 10 seeds, and save the predictions used by the time-window
+evaluation.
+
+  T1, T2    five methods each; the method carried forward is the one with the
+            best VALIDATION score
+  T2_blind  the chosen T2 method without the window inputs (diagnostic)
+  spread    |T2 error| model, trained on out-of-fold errors
+
+Outputs
+  results/metrics/deviation_modeling_results.json
+  results/predictions/val_predictions.parquet   (models fitted on train)
+  results/predictions/test_predictions.parquet  (models fitted on train+val)
+
+Every finished unit of work is written to a cache directory and reused, so an
+interrupted run resumes where it stopped. --stage runs one part only (the T1
+and T2 parts are independent and can run side by side).
 
 Usage:
-    python run_deviation_modeling.py --smoke      # fast correctness check
-    python run_deviation_modeling.py               # full run
+    python run_deviation_modeling.py --smoke   # quick correctness check
+    python run_deviation_modeling.py           # full run
+    python run_deviation_modeling.py --stage T1|T2|predict [--seeds 0,1,2]
 """
 from __future__ import annotations
 
@@ -17,8 +31,6 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from scipy import stats
-from sklearn.inspection import permutation_importance
 
 import deviation_models as dm
 import features as feat
@@ -26,157 +38,171 @@ import features as feat
 ROOT = Path(__file__).resolve().parents[1]
 PROCESSED = ROOT / "data" / "processed"
 RESULTS_METRICS = ROOT / "results" / "metrics"
-RESULTS_METRICS.mkdir(parents=True, exist_ok=True)
+RESULTS_PRED = ROOT / "results" / "predictions"
+
+KEEP = ["Route ID", "Driver ID", "Stop ID", "route_week", "rankP", "Delivery", "Depot",
+        "Arrived Time", "Earliest Time", "Latest Time", "window_width", "window_mid",
+        "reordered", "on_time"]
+
+
+def cached(path: Path | None, compute):
+    """JSON result of compute(), reused from `path` when it exists."""
+    if path is not None and path.exists():
+        return json.loads(path.read_text())
+    out = compute()
+    if path is not None:
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(out, default=float))
+        tmp.rename(path)
+    return out
 
 
 def load_splits():
     stop = pd.read_parquet(PROCESSED / "stop_table.parquet")
-    train = stop[stop["split"] == "train"]
-    val = stop[stop["split"] == "val"]
-    test = stop[stop["split"] == "test"]
-    return stop, train, val, test
+    return stop, *(stop[stop["split"] == s].reset_index(drop=True) for s in ("train", "val", "test"))
 
 
-def prep_task(task: str, train: pd.DataFrame, val: pd.DataFrame, test: pd.DataFrame,
-              drop_features: list[str] | None = None):
-    X_train, y_train = feat.build_xy(train, task, drop_features=drop_features)
-    X_val, y_val = feat.build_xy(val, task, drop_features=drop_features)
-    X_test, y_test = feat.build_xy(test, task, drop_features=drop_features)
-    # align dummy columns across splits (val/test may lack a category level seen in train)
+def prep_task(task: str, train, val, test, drop_features=None) -> dict:
+    X_train, y_train = feat.build_xy(train, task, drop_features)
+    X_val, y_val = feat.build_xy(val, task, drop_features)
+    X_test, y_test = feat.build_xy(test, task, drop_features)
     X_val = X_val.reindex(columns=X_train.columns, fill_value=0.0)
     X_test = X_test.reindex(columns=X_train.columns, fill_value=0.0)
     medians = feat.impute_fit(X_train)
-    X_train = feat.impute_apply(X_train, medians)
-    X_val = feat.impute_apply(X_val, medians)
-    X_test = feat.impute_apply(X_test, medians)
-    X_trainval = pd.concat([X_train, X_val], axis=0)
-    y_trainval = np.concatenate([y_train, y_val])
+    X_train, X_val, X_test = (feat.impute_apply(X, medians) for X in (X_train, X_val, X_test))
     return dict(X_train=X_train, y_train=y_train, X_val=X_val, y_val=y_val,
-                X_test=X_test, y_test=y_test, X_trainval=X_trainval,
-                y_trainval=y_trainval, medians=medians, feature_names=list(X_train.columns))
+                X_test=X_test, y_test=y_test,
+                X_trainval=pd.concat([X_train, X_val], ignore_index=True),
+                y_trainval=np.concatenate([y_train, y_val]),
+                feature_names=list(X_train.columns))
 
 
-def run_task(task: str, data: dict, methods: list[str], n_trials: int, seeds: list[int]) -> dict:
-    is_clf = task == "T1"
-    primary_metric = "auroc" if is_clf else "mae"
-    better = "max" if is_clf else "min"
-
-    tuning_summary = {}
-    multiseed_rows = []
+def tune_and_evaluate(task: str, data: dict, methods: list[str], n_trials: int,
+                      seeds: list[int], log, cache: Path | None = None) -> dict:
+    clf = dm.is_classification(task)
+    tuning, rows = {}, []
     for method in methods:
-        t0 = time.time()
-        best_params, best_val_score, _study = dm.tune_method(
-            method, task, data["X_train"], data["y_train"], data["X_val"], data["y_val"],
-            n_trials=n_trials, seed=0)
-        elapsed = time.time() - t0
-        tuning_summary[method] = {"best_params": best_params, "best_val_score": best_val_score,
-                                   "tuning_seconds": round(elapsed, 1)}
-        print(f"[{task}] {method}: tuned in {elapsed:.1f}s, "
-              f"val {'AUROC' if is_clf else 'neg-MAE'}={best_val_score:.4f}, params={best_params}")
+        def tune(method=method):
+            t0 = time.time()
+            params, score = dm.tune(method, task, data["X_train"], data["y_train"],
+                                    data["X_val"], data["y_val"], n_trials=n_trials)
+            return {"best_params": params, "best_val_score": score,
+                    "tuning_seconds": round(time.time() - t0, 1)}
 
-        seed_results = dm.multi_seed_test_eval(
-            method, task, best_params, data["X_trainval"], data["y_trainval"],
-            data["X_test"], data["y_test"], seeds=seeds)
-        multiseed_rows.extend(seed_results)
+        tuning[method] = cached(cache and cache / f"{task}_{method}_tune.json", tune)
+        params, score = tuning[method]["best_params"], tuning[method]["best_val_score"]
+        log(f"[{task}] {method}: {tuning[method]['tuning_seconds']}s, "
+            f"val {'AUROC' if clf else 'neg-MAE'}={score:.4f}, {params}")
+        for seed in seeds:
+            def evaluate(method=method, params=params, seed=seed):
+                pred = dm.fit_predict(method, task, params, seed, data["X_trainval"],
+                                      data["y_trainval"], data["X_test"])[0]
+                m = (dm.classification_metrics if clf else dm.regression_metrics)(data["y_test"], pred)
+                return {"method": method, "seed": seed, **m}
 
-    results_df = pd.DataFrame(multiseed_rows)
-
-    # pick best method by mean primary metric on test (multi-seed)
-    agg = results_df.groupby("method")[primary_metric].mean()
-    best_method = agg.idxmax() if better == "max" else agg.idxmin()
-
-    # pairwise statistical tests (paired across seeds) vs. best method, Holm correction.
-    # Pivot to seed x method explicitly (rather than relying on row order) so
-    # the pairing is correct even if results were produced out of order.
-    wide = results_df.pivot_table(index="seed", columns="method", values=primary_metric)
-    pvals = {}
-    for method in methods:
-        if method == best_method:
-            continue
-        paired = wide[[best_method, method]].dropna()
-        a = paired[best_method].values
-        b = paired[method].values
-        if len(a) < 2:
-            pvals[method] = float("nan")
-            continue
-        # Wilcoxon requires non-zero differences and enough samples to be well-defined
-        diffs_nonzero = np.any(a != b)
-        if len(a) >= 6 and diffs_nonzero:
-            stat, p = stats.wilcoxon(a, b)
-        else:
-            stat, p = stats.ttest_rel(a, b)
-        pvals[method] = float(p)
-    if pvals:
-        methods_sorted = sorted(pvals, key=lambda m: pvals[m])
-        m = len(methods_sorted)
-        holm = {}
-        for i, meth in enumerate(methods_sorted):
-            holm[meth] = min(1.0, pvals[meth] * (m - i))
-        # enforce monotonicity of Holm-adjusted p-values
-        running_max = 0.0
-        for meth in methods_sorted:
-            running_max = max(running_max, holm[meth])
-            holm[meth] = running_max
-    else:
-        holm = {}
-
-    test_summary_df = results_df.groupby("method").agg(["mean", "std"])
-    test_summary_df.columns = [f"{metric}_{stat}" for metric, stat in test_summary_df.columns]
-    test_summary = test_summary_df.to_dict(orient="index")  # {method: {"auroc_mean": ..., ...}}
-
-    return {
-        "task": task,
-        "primary_metric": primary_metric,
-        "tuning_summary": tuning_summary,
-        "multiseed_results": results_df.to_dict(orient="records"),
-        "test_summary": test_summary,
-        "best_method": best_method,
-        "pvalues_vs_best_holm": holm,
-        "feature_names": data["feature_names"],
-    }
+            rows.append(cached(cache and cache / f"{task}_{method}_test{seed}.json", evaluate))
+        means = pd.DataFrame([r for r in rows if r["method"] == method]).mean(numeric_only=True)
+        log(f"[{task}] {method}: test " + ", ".join(f"{k}={v:.4f}" for k, v in means.items() if k != "seed"))
+    best = max(methods, key=lambda m: tuning[m]["best_val_score"])
+    res = pd.DataFrame(rows)
+    summary = res.drop(columns="seed").groupby("method").agg(["mean", "std"])
+    summary.columns = [f"{a}_{b}" for a, b in summary.columns]
+    return {"tuning_summary": tuning, "multiseed_results": rows,
+            "test_summary": summary.to_dict(orient="index"), "best_method": best,
+            "feature_names": data["feature_names"]}
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--smoke", action="store_true", help="fast run to check correctness")
+    ap.add_argument("--smoke", action="store_true")
+    ap.add_argument("--stage", choices=["all", "T1", "T2", "predict"], default="all")
+    ap.add_argument("--seeds", help="comma-separated subset of seeds for --stage predict")
+    ap.add_argument("--cache", type=Path, default=ROOT / "results" / "cache")
     args = ap.parse_args()
-
-    methods = dm.METHODS
-    if args.smoke:
-        n_trials, seeds = 3, [0, 1]
-    else:
-        n_trials, seeds = 30, list(range(10))
-
-    stop, train, val, test = load_splits()
-    print(f"train={len(train)} val={len(val)} test={len(test)} rows")
-
-    all_results = {}
-    for task in ["T1", "T2"]:
-        print(f"\n===== TASK {task} =====")
-        data = prep_task(task, train, val, test)
-        print(f"n_features={len(data['feature_names'])}: {data['feature_names']}")
-        res = run_task(task, data, methods, n_trials=n_trials, seeds=seeds)
-        all_results[task] = res
-        print(f"[{task}] BEST METHOD = {res['best_method']}")
-
-        best_method = res["best_method"]
-        best_params_raw = res["tuning_summary"][best_method]["best_params"]
-        params = dm.finalize_params(best_method, best_params_raw)
-        final_model = dm.get_model(best_method, task, params, seed=0)
-        final_model.fit(data["X_trainval"], data["y_trainval"])
-        scoring = "roc_auc" if task == "T1" else "neg_mean_absolute_error"
-        pi = permutation_importance(final_model, data["X_test"], data["y_test"],
-                                     scoring=scoring, n_repeats=8, random_state=0, n_jobs=-1)
-        imp_df = pd.DataFrame({"feature": data["feature_names"],
-                                "importance": pi.importances_mean,
-                                "importance_std": pi.importances_std}).sort_values("importance", ascending=False)
-        suffix_tmp = "_smoke" if args.smoke else ""
-        imp_df.to_csv(RESULTS_METRICS / f"feature_importance_{task}{suffix_tmp}.csv", index=False)
-
+    methods = ["linear", "xgboost"] if args.smoke else dm.METHODS
+    n_trials, n_spread, seeds = (2, 2, [0]) if args.smoke else (30, 20, list(range(10)))
     suffix = "_smoke" if args.smoke else ""
+
+    t_start = time.time()
+    log = lambda msg: print(f"{time.time() - t_start:7.0f}s  {msg}", flush=True)
+    stop, train, val, test = load_splits()
+    log(f"train={len(train)} val={len(val)} test={len(test)} rows")
+
+    cache = args.cache / ("smoke" if args.smoke else "full")
+    cache.mkdir(parents=True, exist_ok=True)
+    data = {t: prep_task(t, train, val, test) for t in ("T1", "T2", "T2_blind")}
+    if args.stage in ("T1", "T2"):
+        tune_and_evaluate(args.stage, data[args.stage], methods, n_trials, seeds, log, cache)
+        return
+    results = {t: tune_and_evaluate(t, data[t], methods, n_trials, seeds, log, cache) for t in ("T1", "T2")}
+    m2 = results["T2"]["best_method"]
+    results["T2_blind"] = tune_and_evaluate("T2_blind", data["T2_blind"], [m2], n_trials, seeds, log, cache)
+
+    # spread model, tuned on validation errors of the train-only T2 model
+    p2 = results["T2"]["tuning_summary"][m2]["best_params"]
+    d2 = data["T2"]
+    def tune_spread():
+        oof0 = dm.oof_predictions(m2, p2, "T2", d2["X_train"], d2["y_train"], train["route_week"], 0)
+        pred_val0 = dm.fit_predict(m2, "T2", p2, 0, d2["X_train"], d2["y_train"], d2["X_val"])[0]
+        S_train = dm.spread_features(d2["X_train"], oof0, train["window_mid"].to_numpy())
+        S_val = dm.spread_features(d2["X_val"], pred_val0, val["window_mid"].to_numpy())
+        params, score = dm.tune_spread(S_train, np.abs(d2["y_train"] - oof0), S_val,
+                                       np.abs(d2["y_val"] - pred_val0), n_trials=n_spread)
+        return {"best_params": params, "val_mae_of_abs_error": -score}
+
+    results["spread"] = cached(cache / "spread_tune.json", tune_spread)
+    sp_params = results["spread"]["best_params"]
+    log(f"[spread] val MAE of |error| = {results['spread']['val_mae_of_abs_error']:.2f}, {sp_params}")
+
+    # predictions for the time-window evaluation
+    t1m = results["T1"]["best_method"]
+    p1 = results["T1"]["tuning_summary"][t1m]["best_params"]
+    mb = results["T2_blind"]["best_method"]
+    pb = results["T2_blind"]["tuning_summary"][mb]["best_params"]
+    val_frames, test_frames = [], []
+    todo = [int(x) for x in args.seeds.split(",")] if args.seeds else seeds
+    for seed in todo:
+        v_path, t_path = cache / f"val_seed{seed}.parquet", cache / f"test_seed{seed}.parquet"
+        if v_path.exists() and t_path.exists():
+            val_frames.append(pd.read_parquet(v_path))
+            test_frames.append(pd.read_parquet(t_path))
+            continue
+        d1, db = data["T1"], data["T2_blind"]
+        # stage A: fitted on train, predicts val (calibration)
+        risk_v = dm.fit_predict(t1m, "T1", p1, seed, d1["X_train"], d1["y_train"], d1["X_val"])[0]
+        blind_v = dm.fit_predict(mb, "T2_blind", pb, seed, db["X_train"], db["y_train"], db["X_val"])[0]
+        oof = dm.oof_predictions(m2, p2, "T2", d2["X_train"], d2["y_train"], train["route_week"], seed)
+        pred_v = dm.fit_predict(m2, "T2", p2, seed, d2["X_train"], d2["y_train"], d2["X_val"])[0]
+        S_tr = dm.spread_features(d2["X_train"], oof, train["window_mid"].to_numpy())
+        S_v = dm.spread_features(d2["X_val"], pred_v, val["window_mid"].to_numpy())
+        spread_v = dm.fit_spread(sp_params, seed, S_tr, np.abs(d2["y_train"] - oof), S_v)[0]
+        # stage B: fitted on train+val, predicts test
+        risk_t = dm.fit_predict(t1m, "T1", p1, seed, d1["X_trainval"], d1["y_trainval"], d1["X_test"])[0]
+        blind_t = dm.fit_predict(mb, "T2_blind", pb, seed, db["X_trainval"], db["y_trainval"], db["X_test"])[0]
+        groups = np.concatenate([train["route_week"].to_numpy(), val["route_week"].to_numpy()])
+        oof_tv = dm.oof_predictions(m2, p2, "T2", d2["X_trainval"], d2["y_trainval"], groups, seed)
+        pred_t = dm.fit_predict(m2, "T2", p2, seed, d2["X_trainval"], d2["y_trainval"], d2["X_test"])[0]
+        mids_tv = np.concatenate([train["window_mid"].to_numpy(), val["window_mid"].to_numpy()])
+        S_tv = dm.spread_features(d2["X_trainval"], oof_tv, mids_tv)
+        S_te = dm.spread_features(d2["X_test"], pred_t, test["window_mid"].to_numpy())
+        spread_t = dm.fit_spread(sp_params, seed, S_tv, np.abs(d2["y_trainval"] - oof_tv), S_te)[0]
+        val_frames.append(val[KEEP].assign(seed=seed, risk=risk_v, pred=pred_v,
+                                           pred_blind=blind_v, spread=spread_v))
+        test_frames.append(test[KEEP].assign(seed=seed, risk=risk_t, pred=pred_t,
+                                             pred_blind=blind_t, spread=spread_t))
+        val_frames[-1].to_parquet(v_path, index=False)
+        test_frames[-1].to_parquet(t_path, index=False)
+        log(f"predictions for seed {seed} done")
+    if len(todo) < len(seeds):
+        return
+
+    RESULTS_METRICS.mkdir(parents=True, exist_ok=True)
+    RESULTS_PRED.mkdir(parents=True, exist_ok=True)
+    pd.concat(val_frames, ignore_index=True).to_parquet(RESULTS_PRED / f"val_predictions{suffix}.parquet", index=False)
+    pd.concat(test_frames, ignore_index=True).to_parquet(RESULTS_PRED / f"test_predictions{suffix}.parquet", index=False)
     with open(RESULTS_METRICS / f"deviation_modeling_results{suffix}.json", "w") as f:
-        json.dump(all_results, f, indent=2, default=str)
-    print("\nSaved results.")
+        json.dump(results, f, indent=2, default=float)
+    log("saved results")
 
 
 if __name__ == "__main__":
