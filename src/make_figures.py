@@ -78,8 +78,8 @@ def fig_timing():
     d = stop[(stop["Delivery"] == 1) & (stop["window_width"] > 0)]
     y, E, L = (d[c].to_numpy() for c in ["Arrived Time", "Earliest Time", "Latest Time"])
 
-    fig = plt.figure(figsize=(COLUMN_IN, 3.25))
-    gs = fig.add_gridspec(2, 2, height_ratios=[1, 1.15], hspace=0.52, wspace=0.12,
+    fig = plt.figure(figsize=(COLUMN_IN, 3.4))
+    gs = fig.add_gridspec(2, 2, height_ratios=[1, 1.15], hspace=0.74, wspace=0.12,
                           left=0.12, right=0.965, top=0.93, bottom=0.17)
     axes = [fig.add_subplot(gs[0, 0])]
     axes.append(fig.add_subplot(gs[0, 1], sharey=axes[0]))
@@ -100,8 +100,10 @@ def fig_timing():
         ax.axvline(0, color=INK_2, lw=0.9, ls=(0, (5, 3)))
         j = jumps[key]["jump"]
         ax.set_title(title, pad=3)
-        ax.text(0.04 if key == "open+0" else 0.96, 0.95, f"log jump {j:+.2f}".replace("-", "\u2212"),
-                transform=ax.transAxes, va="top", ha="left" if key == "open+0" else "right", fontsize=7)
+        # two lines, so that the label stays clear of the edge line in the middle
+        ax.text(0.04 if key == "open+0" else 0.96, 0.96, f"log jump\n{j:+.2f}".replace("-", "\u2212"),
+                transform=ax.transAxes, va="top", ha="left" if key == "open+0" else "right", fontsize=7,
+                linespacing=1.05)
         ax.set_xticks([-30, -15, 0, 15, 30])
         ax.set_xlabel("Arrival minus edge (min)", labelpad=1)
     axes[0].set_ylabel("Arrivals (% per min)", labelpad=2)
@@ -117,7 +119,8 @@ def fig_timing():
     ax.axvline(0, color=INK_2, lw=0.9, ls=(0, (5, 3)))
     ax.set_xticks(np.arange(-240, 241, 60))
     ax.set_xlim(-245, 245)
-    ax.set_xlabel("(c) Shift of the window (min)", labelpad=1)
+    ax.set_title("(c) All windows shifted together", pad=3)
+    ax.set_xlabel("Shift of the window, $\\delta$ (min)", labelpad=1)
     ax.set_ylabel("Inside window (%)", labelpad=2)
     ax.legend(loc="upper center", bbox_to_anchor=(0.45, -0.3), ncol=3, fontsize=7,
               handlelength=2.0, columnspacing=0.9, handletextpad=0.4)

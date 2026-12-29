@@ -1,16 +1,16 @@
-Statistic,Value
-Routes analysed (Route ID x Week ID),19826
-Drivers,399
-Unique delivery addresses,10759
-Weeks of operation,32
-Countries,2
-"Route size, mean (stops)",12.44
-"Route size, median (stops)",12.0
-Single-loop routes (<=2 depot visits),93.4%
-Stop-level reorder rate,49.7%
-Routes driven exactly as planned,23.8%
-Deliveries on time,78.0%
-Deliveries early,11.2%
-Deliveries late,10.8%
-Anomalous routes excluded,392 (1.939%)
-Train / Val / Test routes,11287 / 4293 / 4246
+statistic,value
+Routes,19271
+Routes train / val / test,10981 / 4187 / 4103
+Stop-level rows,244982
+Drivers,397
+Addresses,10740
+Weeks,32
+Mean route size,12.712469513777178
+Stop-level reorder rate,0.49844070176584404
+Routes driven exactly as planned (%),23.044989881168597
+Deliveries on time,0.780305184784585
+Deliveries early,0.11212487120791821
+Deliveries late,0.10756994400749675
+Test routes with fewer than two delivery stops,26
+Reallocated test routes,4077
+Reallocated test delivery stops,44650

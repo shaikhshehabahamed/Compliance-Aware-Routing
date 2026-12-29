@@ -6,6 +6,8 @@ history, the driver history, or both are removed; each variant is refitted
 over the 10 seeds. Differences from the full model are reported with 95%
 bootstrap intervals over test routes (seed-averaged predictions).
 
+Refitted variants are kept under results/cache, so an interrupted run resumes.
+
 Output: results/metrics/ablation_features_results.json
     python run_ablation_features.py [--smoke]
 """
@@ -38,6 +40,7 @@ VARIANTS = {
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--smoke", action="store_true")
+    ap.add_argument("--cache", type=Path, default=ROOT / "results" / "cache")
     args = ap.parse_args()
     suffix = "_smoke" if args.smoke else ""
     seeds = [0] if args.smoke else list(range(10))
@@ -48,6 +51,8 @@ def main():
     stop, train, val, test = load_splits()
     codes, uniq = pd.factorize(test["Route ID"])
     rng = np.random.default_rng(0)
+    cache = args.cache / ("ablation_smoke" if args.smoke else "ablation")
+    cache.mkdir(parents=True, exist_ok=True)
 
     out = {}
     for task in ("T1", "T2"):
@@ -58,11 +63,17 @@ def main():
         metric = (lambda p: float(roc_auc_score(y, p))) if task == "T1" else (lambda p: float(np.abs(y - p).mean()))
         rows = {"full": {"value": metric(ref)}}
         for name, drop in VARIANTS.items():
-            data = prep_task(task, train, val, test, drop_features=drop)
-            p = np.zeros(len(test))
-            for seed in seeds:
-                p += dm.fit_predict(method, task, params, seed, data["X_trainval"], data["y_trainval"],
-                                    data["X_test"])[0] / len(seeds)
+            path = cache / f"{task}_{name}.npz"
+            saved = np.load(path) if path.exists() else None
+            if saved is not None and str(saved["spec"]) == json.dumps([method, params, seeds]):
+                p = saved["pred"]
+            else:
+                data = prep_task(task, train, val, test, drop_features=drop)
+                p = np.zeros(len(test))
+                for seed in seeds:
+                    p += dm.fit_predict(method, task, params, seed, data["X_trainval"], data["y_trainval"],
+                                        data["X_test"])[0] / len(seeds)
+                np.savez(path, pred=p, spec=json.dumps([method, params, seeds]))
             if task == "T1":
                 d = boot_auc_diff(y, p, ref, codes, len(uniq), 100 if args.smoke else 2000, rng)
             else:

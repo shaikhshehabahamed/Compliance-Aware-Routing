@@ -169,13 +169,18 @@ def main():
     n = len(sh)
     d_mae = boot_mean_diff(np.abs(sh - gr["degree"].to_numpy()), np.abs(sh - ref), np.arange(n), n, N_BOOT, rng)
     d_auc = boot_auc_diff(over.to_numpy(), gr["over"].to_numpy(), ref, np.arange(n), n, n_auc, rng)
+    # "ensemble" values use predictions averaged over seeds; "methods" holds means of per-seed scores
+    ens = {"gru": {"degree_mae": float(np.abs(sh - gr["degree"]).mean()),
+                   "over_auroc": float(roc_auc_score(over, gr["over"]))},
+           best: {"degree_mae": float(np.abs(sh - ref).mean()), "over_auroc": float(roc_auc_score(over, ref))}}
     out["route_level"] = {
-        "tau": tau, "n_routes": n, "methods": methods, "constant_degree_mae": base["constant_degree_mae"],
+        "tau": tau, "n_routes": n, "methods": methods, "ensemble": ens,
+        "constant_degree_mae": base["constant_degree_mae"],
         "gru_minus_best": {
             "best": best,
-            "degree_mae": float(np.abs(sh - gr["degree"]).mean() - np.abs(sh - ref).mean()),
+            "degree_mae": ens["gru"]["degree_mae"] - ens[best]["degree_mae"],
             "degree_mae_ci": ci(d_mae),
-            "over_auroc": float(roc_auc_score(over, gr["over"]) - roc_auc_score(over, ref)),
+            "over_auroc": ens["gru"]["over_auroc"] - ens[best]["over_auroc"],
             "over_auroc_ci": ci(d_auc)},
     }
     log(f"route level: {out['route_level']}")
